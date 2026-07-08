@@ -51,6 +51,7 @@ struct ManagarmProcessData {
     mbus_lane: hel_sys::HelHandle,
     thread_page: NonNull<()>,
     file_table: NonNull<hel_sys::HelHandle>,
+    file_table_size: usize,
     clock_tracker_page: NonNull<()>,
     hierarchy_handle: hel_sys::HelHandle,
 }

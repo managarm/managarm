@@ -159,6 +159,7 @@ async::result<void> observeThread(std::shared_ptr<Process> self,
 				vmContext->clientMbusLane(),
 				self->clientThreadPage(),
 				static_cast<HelHandle *>(self->clientFileTable()),
+				fileTableSize,
 				self->clientClkTrackerPage(),
 				vmContext->clientHierarchyHandle(),
 			};

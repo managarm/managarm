@@ -237,6 +237,12 @@ struct FileDescriptor {
 
 struct FileContext;
 
+// Number of file descriptors that fit into the shared file table.
+inline constexpr size_t fileTableSize = 1024;
+// Size (in bytes) of the shared file table memory region, rounded up to full pages.
+inline constexpr size_t fileTableMemorySize =
+		(fileTableSize * sizeof(HelHandle) + kHelPageSize - 1) & ~size_t(kHelPageSize - 1);
+
 // The handles of the files of a FileContext, as they are visible in one address space.
 struct ClientFileTable {
 	friend struct FileContext;
@@ -304,8 +310,7 @@ public:
 
 	void setFdLimit(uint64_t limit) {
 		std::lock_guard lock{_mutex};
-		// TODO: increase the limit once we allow more than one shared fd -> HelHandle mapping page
-		fdLimit_ = std::min(limit, maxFileDescriptors);
+		fdLimit_ = std::min(limit, fileTableSize);
 	}
 
 private:
@@ -323,11 +328,8 @@ private:
 	// Protected by _mutex.
 	std::vector<ClientFileTable *> clientTables_;
 
-	// Keep the FD limit in sync with mlibc; the table occupies one native page.
-	static constexpr uint64_t maxFileDescriptors = 512;
-	static_assert(maxFileDescriptors * sizeof(HelHandle) <= kHelPageSize);
 	// Protected by _mutex.
-	uint64_t fdLimit_ = maxFileDescriptors;
+	uint64_t fdLimit_ = fileTableSize;
 };
 
 struct UserSignal {
