@@ -562,20 +562,27 @@ namespace posix {
 				panicLogger() << "thor: Failed to attach file lane" << frg::endlog;
 			Handle handle = *handleOutcome;
 
+			::posix::FdSlot slot{
+				.sequence = 2,
+				.handle = handle,
+				.fdPersonality = ::posix::fdPersonalityDefault,
+				.reserved = 0,
+			};
+
 			for(int fd = 0; fd < (int)openFiles.size(); ++fd) {
 				if(openFiles[fd])
 					continue;
 				openFiles[fd] = file;
-				auto copyOutcome = co_await fileTableMemory->copyTo(sizeof(Handle) * fd,
-						&handle, sizeof(Handle), fetchNone, {});
+				auto copyOutcome = co_await fileTableMemory->copyTo(sizeof(slot) * fd,
+						&slot, sizeof(slot), fetchNone, {});
 				assert(copyOutcome);
 				co_return fd;
 			}
 
 			int fd = openFiles.size();
 			openFiles.push(file);
-			auto copyOutcome = co_await fileTableMemory->copyTo(sizeof(Handle) * fd,
-					&handle, sizeof(Handle), fetchNone, {});
+			auto copyOutcome = co_await fileTableMemory->copyTo(sizeof(slot) * fd,
+					&slot, sizeof(slot), fetchNone, {});
 			assert(copyOutcome);
 			co_return fd;
 		}
@@ -1174,8 +1181,8 @@ namespace posix {
 					info.posixHandle,
 					mbusHandle,
 					nullptr,
-					reinterpret_cast<HelHandle *>(clientFileTable),
-					0x1000 / sizeof(HelHandle),
+					reinterpret_cast<::posix::FdSlot *>(clientFileTable),
+					0x1000 / sizeof(::posix::FdSlot),
 					nullptr,
 					hierarchyHandle,
 				};

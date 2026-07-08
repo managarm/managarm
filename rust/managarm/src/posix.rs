@@ -46,11 +46,19 @@ pub enum PosixSupercall {
 }
 
 #[repr(C)]
+struct FdSlot {
+    sequence: u64,
+    handle: hel_sys::HelHandle,
+    fd_personality: u64,
+    reserved: u64,
+}
+
+#[repr(C)]
 struct ManagarmProcessData {
     posix_lane: hel_sys::HelHandle,
     mbus_lane: hel_sys::HelHandle,
     thread_page: NonNull<()>,
-    file_table: NonNull<hel_sys::HelHandle>,
+    file_table: NonNull<FdSlot>,
     file_table_size: usize,
     clock_tracker_page: NonNull<()>,
     hierarchy_handle: hel_sys::HelHandle,

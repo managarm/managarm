@@ -241,7 +241,7 @@ struct FileContext;
 inline constexpr size_t fileTableSize = 1024;
 // Size (in bytes) of the shared file table memory region, rounded up to full pages.
 inline constexpr size_t fileTableMemorySize =
-		(fileTableSize * sizeof(HelHandle) + kHelPageSize - 1) & ~size_t(kHelPageSize - 1);
+		(fileTableSize * sizeof(posix::FdSlot) + kHelPageSize - 1) & ~size_t(kHelPageSize - 1);
 
 // The handles of the files of a FileContext, as they are visible in one address space.
 struct ClientFileTable {
@@ -261,9 +261,12 @@ struct ClientFileTable {
 	}
 
 private:
-	HelHandle *table_() {
-		return reinterpret_cast<HelHandle *>(window_.get());
+	posix::FdSlot *table_() {
+		return reinterpret_cast<posix::FdSlot *>(window_.get());
 	}
+
+	// Updates the entry for fd under the seqlock protocol and returns the previous handle.
+	HelHandle writeEntry_(int fd, HelHandle handle);
 
 	std::shared_ptr<FileContext> fileContext_;
 	std::shared_ptr<VmContext> vmContext_;

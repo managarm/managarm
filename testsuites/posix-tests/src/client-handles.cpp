@@ -40,7 +40,7 @@ constexpr uint64_t cloneTimeoutNanos = 10'000'000'000;
 
 int cloneProbeFd;
 int cloneExpectedFd;
-std::atomic<HelHandle *> cloneChildTable;
+std::atomic<posix::FdSlot *> cloneChildTable;
 std::atomic<bool> cloneParentReady;
 
 [[noreturn]] NO_TLS void exitClone(int code) {
@@ -67,7 +67,7 @@ NO_TLS uint64_t cloneClock() {
 	if(helSyscall2(kHelCallSuper + posix::superGetProcessData,
 			reinterpret_cast<HelWord>(&data), sizeof(posix::ManagarmProcessData)))
 		exitClone(10);
-	if(!data.fileTable[cloneProbeFd])
+	if(!data.fileTable[cloneProbeFd].handle)
 		exitClone(11);
 	cloneChildTable.store(data.fileTable);
 
@@ -77,11 +77,11 @@ NO_TLS uint64_t cloneClock() {
 		if(cloneClock() > deadline)
 			exitClone(12);
 	}
-	if(!data.fileTable[cloneProbeFd])
+	if(!data.fileTable[cloneProbeFd].handle)
 		exitClone(13);
 
 	// The universe is shared with the parent, so the handle has to be valid.
-	if(!cloneHandleExists(data.fileTable[cloneProbeFd]))
+	if(!cloneHandleExists(data.fileTable[cloneProbeFd].handle))
 		exitClone(14);
 
 	exitClone(0);
@@ -93,18 +93,18 @@ NO_TLS uint64_t cloneClock() {
 	if(helSyscall2(kHelCallSuper + posix::superGetProcessData,
 			reinterpret_cast<HelWord>(&data), sizeof(posix::ManagarmProcessData)))
 		exitClone(10);
-	if(!data.fileTable[cloneProbeFd])
+	if(!data.fileTable[cloneProbeFd].handle)
 		exitClone(11);
-	if(!cloneHandleExists(data.fileTable[cloneProbeFd]))
+	if(!cloneHandleExists(data.fileTable[cloneProbeFd].handle))
 		exitClone(12);
 
 	// FDs that the parent opens have to show up in this address space, too.
 	auto deadline = cloneClock() + cloneTimeoutNanos;
-	while(!data.fileTable[cloneExpectedFd]) {
+	while(!data.fileTable[cloneExpectedFd].handle) {
 		if(cloneClock() > deadline)
 			exitClone(13);
 	}
-	if(!cloneHandleExists(data.fileTable[cloneExpectedFd]))
+	if(!cloneHandleExists(data.fileTable[cloneExpectedFd].handle))
 		exitClone(14);
 
 	exitClone(0);
@@ -150,7 +150,7 @@ DEFINE_TEST(clone_vm_without_files, ([] {
 	assert_errno("open", fd >= 0);
 
 	auto ownTable = getProcessData().fileTable;
-	assert(ownTable[fd]);
+	assert(ownTable[fd].handle);
 
 	cloneProbeFd = fd;
 	cloneChildTable.store(nullptr);
@@ -163,7 +163,7 @@ DEFINE_TEST(clone_vm_without_files, ([] {
 	assert(cloneChildTable.load() != ownTable);
 
 	close(fd);
-	assert(!ownTable[fd]);
+	assert(!ownTable[fd].handle);
 	cloneParentReady.store(true);
 	waitForClone();
 }))
@@ -191,6 +191,6 @@ DEFINE_TEST(clone_files_without_vm, ([] {
 	close(fd);
 	fd = open("/dev/null", O_RDONLY);
 	assert_errno("open", fd >= 0);
-	assert(getProcessData().fileTable[fd]);
+	assert(getProcessData().fileTable[fd].handle);
 	close(fd);
 }))
