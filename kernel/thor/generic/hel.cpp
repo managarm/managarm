@@ -1119,6 +1119,37 @@ HelError doSubmitInvalidateMemory(HelHandle handle, smarter::shared_ptr<IpcQueue
 	return kHelErrNone;
 }
 
+HelError doSubmitWriteProtectMemory(HelHandle handle, smarter::shared_ptr<IpcQueue> queue,
+		uint32_t flags, uintptr_t context) {
+	auto thisThread = getCurrentThread();
+	auto thisUniverse = thisThread->getUniverse();
+
+	if(flags & ~kHelWriteProtectLift)
+		return kHelErrIllegalArgs;
+
+	auto memoryOutcome = thisUniverse->resolveObject<DescriptorType::memoryView>(handle, kHelRightManage);
+	if(!memoryOutcome)
+		return translateError(memoryOutcome.error());
+	auto memory = std::move(*memoryOutcome);
+
+	// IpcQueue::create() guarantees that a HelSimpleResult fits into a chunk.
+
+	[](smarter::shared_ptr<MemoryView> memory, bool enable,
+			smarter::shared_ptr<IpcQueue> queue, uintptr_t context,
+			enable_detached_coroutine) -> void {
+		auto outcome = co_await onExceptionalWq(memory->setWriteProtection(enable));
+
+		HelSimpleResult helResult{.error = kHelErrNone, .reserved = {}};
+		if(!outcome)
+			helResult.error = translateError(outcome.error());
+		QueueSource ipcSource{&helResult, sizeof(HelSimpleResult), nullptr};
+		co_await queue->submit(&ipcSource, context);
+	}(std::move(memory), !(flags & kHelWriteProtectLift), std::move(queue), context,
+		enable_detached_coroutine{getCurrentThread()->mainWorkQueue().lock()});
+
+	return kHelErrNone;
+}
+
 HelError doSubmitPopulateSpace(HelHandle handle, smarter::shared_ptr<IpcQueue> queue,
 		uintptr_t addr, size_t len, uintptr_t context) {
 	auto this_thread = getCurrentThread();
@@ -2487,7 +2518,9 @@ HelError doSubmitLockMemoryView(HelHandle handle, smarter::shared_ptr<IpcQueue> 
 
 		// Touch the memory range.
 		// TODO: this should be optional (it is only really useful for no-backing mappings).
-		auto touchOutcome = co_await onExceptionalWq(memory->touchFullRange(offset, size, fetchRequireMutable, {}));
+		// Mutable pages are not required: views that replace pages on write (i.e., CoW)
+		// materialize the pages that lockRange() covers regardless of the fetch flags.
+		auto touchOutcome = co_await onExceptionalWq(memory->touchFullRange(offset, size, fetchNone, {}));
 		if(!touchOutcome) {
 			HelHandleResult helResult{.error = translateError(touchOutcome.error())};
 			QueueSource ipcSource{&helResult, sizeof(HelHandleResult), nullptr};
@@ -5163,6 +5196,17 @@ void thor::submitFromSq(smarter::shared_ptr<IpcQueue> queue, uint32_t opcode,
 		memcpy(&sqData, sqSpan.data(), sizeof(sqData));
 		error = doSubmitSetSwapRegion(sqData.swapHandle, queue, sqData.region,
 				sqData.numPages, context);
+		break;
+	}
+	case kHelSubmitWriteProtectMemory: {
+		if(sqSpan.size() < sizeof(HelSqWriteProtectMemory)) {
+			infoLogger() << "Bad length for kHelSubmitWriteProtectMemory" << frg::endlog;
+			error = kHelErrBufferTooSmall;
+			break;
+		}
+		HelSqWriteProtectMemory sqData;
+		memcpy(&sqData, sqSpan.data(), sizeof(sqData));
+		error = doSubmitWriteProtectMemory(sqData.handle, queue, sqData.flags, context);
 		break;
 	}
 	default:
