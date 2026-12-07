@@ -661,21 +661,30 @@ struct drm_core::File::HandleIoctl {
 			std::vector<drm_core::Assignment> assignments;
 			if(req.drm_mode_valid()) {
 				auto mode_blob = self->_device->registerBlob(std::move(mode_buffer));
-				auto fb = self->_device->findObject(req.drm_fb_id());
-				if (!fb) {
+				auto mode = reinterpret_cast<const drm_mode_modeinfo *>(mode_blob->data());
+				auto fb = req.drm_fb_id() == UINT32_C(-1)
+				              ? crtc->primaryPlane()->getFrameBuffer()->sharedModeObject()
+				              : self->_device->findObject(req.drm_fb_id());
+				if (!fb || fb->type() != ObjectType::frameBuffer) {
 					co_await sendError(managarm::fs::Errors::FILE_NOT_FOUND);
+					co_return {};
+				}
+
+				if (fb->asFrameBuffer()->getHeight() < (req.drm_y() + mode->vdisplay)
+				    || fb->asFrameBuffer()->getWidth() < (req.drm_x() + mode->hdisplay)) {
+					co_await sendError(managarm::fs::Errors::NO_SPACE_LEFT);
 					co_return {};
 				}
 
 				assignments.push_back(Assignment::withInt(crtc->sharedModeObject(), self->_device->activeProperty(), true));
 				assignments.push_back(Assignment::withBlob(crtc->sharedModeObject(), self->_device->modeIdProperty(), mode_blob));
 				assignments.push_back(Assignment::withModeObj(crtc->primaryPlane()->sharedModeObject(), self->_device->fbIdProperty(), fb));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcWProperty(), fb->asFrameBuffer()->getWidth() << 16));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcHProperty(), fb->asFrameBuffer()->getHeight() << 16));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcXProperty(), 0));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcYProperty(), 0));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcWProperty(), fb->asFrameBuffer()->getWidth()));
-				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcHProperty(), fb->asFrameBuffer()->getHeight()));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcWProperty(), mode->hdisplay << 16));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcHProperty(), mode->vdisplay << 16));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcXProperty(), req.drm_x() << 16));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->srcYProperty(), req.drm_y() << 16));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcWProperty(), mode->hdisplay));
+				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcHProperty(), mode->vdisplay));
 				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcXProperty(), 0));
 				assignments.push_back(Assignment::withInt(crtc->primaryPlane()->sharedModeObject(), self->_device->crtcYProperty(), 0));
 
