@@ -68,6 +68,12 @@ HandleRequest::operator()(managarm::posix::VmMapRequest &&req,
 		}
 	}
 
+	bool mayWrite = copyOnWrite || !file || file->isOpenedForWriting();
+	if(!mayWrite && (req.mode() & PROT_WRITE)) {
+		co_await sendErrorResponse<managarm::posix::VmMapResponse>(conversation, managarm::posix::Errors::ACCESS_DENIED);
+		co_return {};
+	}
+
 	if(req.size() == 0) {
 		co_await sendErrorResponse<managarm::posix::VmMapResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS);
 		co_return {};
@@ -108,7 +114,7 @@ HandleRequest::operator()(managarm::posix::VmMapRequest &&req,
 
 			result = co_await self->vmContext()->mapFile(hint,
 					helix::UniqueDescriptor{handle}, nullptr,
-					0, size, false, nativeFlags);
+					0, size, false, nativeFlags, mayWrite);
 		}
 	}else{
 		auto memory = co_await file->accessMemory();
@@ -123,7 +129,7 @@ HandleRequest::operator()(managarm::posix::VmMapRequest &&req,
 		}
 		result = co_await self->vmContext()->mapFile(hint,
 				std::move(*memory), std::move(file),
-				req.rel_offset(), req.size(), copyOnWrite, nativeFlags);
+				req.rel_offset(), req.size(), copyOnWrite, nativeFlags, mayWrite);
 	}
 
 	if(!result) {
