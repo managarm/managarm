@@ -66,6 +66,10 @@ HandleRequest::operator()(managarm::posix::VmMapRequest &&req,
 			co_await sendErrorResponse<managarm::posix::VmMapResponse>(conversation, managarm::posix::Errors::NO_SUCH_FD);
 			co_return {};
 		}
+		if(!(file->accessMode() & semanticRead)) {
+			co_await sendErrorResponse<managarm::posix::VmMapResponse>(conversation, managarm::posix::Errors::ACCESS_DENIED);
+			co_return {};
+		}
 	}
 
 	bool mayWrite = copyOnWrite || !file || file->isOpenedForWriting();
