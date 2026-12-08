@@ -8,13 +8,13 @@ namespace drm_core {
 
 namespace {
 
-std::array<const FormatInfo, 5> formats = {{
+constexpr auto formats = std::to_array<const FormatInfo>({
 	{ .format = DRM_FORMAT_RGB565, .has_alpha = false, .char_per_block = {2, 0, 0, 0} },
 	{ .format = DRM_FORMAT_XRGB8888, .has_alpha = false, .char_per_block = {4, 0, 0, 0} },
 	{ .format = DRM_FORMAT_XBGR8888, .has_alpha = false, .char_per_block = {4, 0, 0, 0} },
 	{ .format = DRM_FORMAT_ARGB8888, .has_alpha = true, .char_per_block = {4, 0, 0, 0} },
 	{ .format = DRM_FORMAT_ABGR8888, .has_alpha = true, .char_per_block = {4, 0, 0, 0} },
-}};
+});
 
 }
 
@@ -22,7 +22,7 @@ std::optional<FormatInfo> getFormatInfo(uint32_t fourcc) {
 	auto entry = std::find_if(formats.begin(), formats.end(),
 		[&] (const auto &e) { return e.format == fourcc; });
 
-	if(!entry)
+	if(entry == formats.end())
 		return std::nullopt;
 
 	return *entry;
