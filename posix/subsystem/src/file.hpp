@@ -392,6 +392,12 @@ using expected = async::result<std::variant<Error, T>>;
 // File class.
 // ----------------------------------------------------------------------------
 
+using SemanticFlags = uint32_t;
+inline constexpr SemanticFlags semanticNonBlock = 1;
+inline constexpr SemanticFlags semanticRead = 2;
+inline constexpr SemanticFlags semanticWrite = 4;
+inline constexpr SemanticFlags semanticAppend = 8;
+
 using PollResult = std::tuple<uint64_t, int, int>;
 using PollWaitResult = std::tuple<uint64_t, int>;
 using PollStatusResult = std::tuple<uint64_t, int>;
@@ -579,6 +585,20 @@ public:
 		return _isOpen.load(std::memory_order_acquire);
 	}
 
+	SemanticFlags accessMode() const {
+		return accessMode_;
+	}
+
+	// One-time initialization function.
+	// Must only be called before the File becomes visible to applications (would cause data races otherwise).
+	void setAccessMode(SemanticFlags semanticFlags) {
+		accessMode_ = semanticFlags & (semanticRead | semanticWrite);
+	}
+
+	bool isOpenedForWriting() const {
+		return accessMode_ & semanticWrite;
+	}
+
 	virtual void handleClose();
 
 private:
@@ -721,6 +741,8 @@ private:
 	DefaultOps _defaultOps;
 
 	std::atomic<bool> _isOpen;
+
+	SemanticFlags accessMode_ = semanticRead | semanticWrite;
 };
 
 struct FileWithDefaults : File {

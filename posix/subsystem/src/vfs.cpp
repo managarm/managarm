@@ -574,6 +574,8 @@ async::result<frg::expected<Error, smarter::shared_ptr<File, FileHandle>>> open(
 
 	auto file = co_await current.second->getTarget()->open(process, current.first, current.second,
 			semantic_flags);
+	if(file)
+		file.value()->setAccessMode(semantic_flags);
 	co_return std::move(file);
 }
 
