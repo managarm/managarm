@@ -102,11 +102,17 @@ private:
 	// While the entity is queued, it is protected by the mutex of the entity's scheduler.
 	bool migratable_;
 
+	// Links pending entities into Scheduler::_pendingList and active ones into Scheduler::waitOrder_.
 	frg::default_list_hook<ScheduleEntity> listHook;
 	frg::pairing_heap_hook<ScheduleEntity> heapHook;
 
 	uint64_t _refClock;
 	uint64_t _runTime;
+
+	// Time at which the entity started to wait for the CPU and its _runTime at that time.
+	// See Scheduler::waitOrder_ for when the wait ends.
+	uint64_t waitClock_;
+	uint64_t waitRunTime_;
 
 	// Scheduler::_systemProgress value at some slice T.
 	// Invariant: This entity's state did not change since T.
@@ -271,6 +277,19 @@ private:
 		>,
 		ScheduleGreater
 	> _waitQueue;
+
+	// Active entities (including the running one) in the order in which they started to wait.
+	// The wait of an entity ends when it is suspended or once it got starvationQuantum of CPU time;
+	// in the latter case, it starts to wait again.
+	// Protected by _mutex.
+	frg::intrusive_list<
+		ScheduleEntity,
+		frg::locate_member<
+			ScheduleEntity,
+			frg::default_list_hook<ScheduleEntity>,
+			&ScheduleEntity::listHook
+		>
+	> waitOrder_;
 
 	// Protected by _mutex.
 	size_t _numWaiting = 0;

@@ -27,6 +27,9 @@ namespace {
 	// Minimum length of a preemption time slice in ns.
 	constexpr int64_t sliceGranularity = 10'000'000;
 
+	// CPU time in ns that ends the wait of an entity, see Scheduler::waitOrder_.
+	constexpr int64_t starvationQuantum = 5'000'000;
+
 	struct IdleTask final : ScheduleEntity {
 		IdleTask()
 		: ScheduleEntity{ScheduleType::idle} { }
@@ -114,6 +117,7 @@ ScheduleEntity::ScheduleEntity(ScheduleType type, bool pinned)
 : type_{type}, pinned_{pinned}, _scheduler{nullptr}, state{ScheduleState::null}, priority{0},
 		migratable_{!pinned},
 		_refClock{0}, _runTime{0},
+		waitClock_{0}, waitRunTime_{0},
 		refProgress{0}, baseUnfairness{0} { }
 
 ScheduleEntity::~ScheduleEntity() {
@@ -251,6 +255,7 @@ void Scheduler::suspendCurrent(bool migratable) {
 
 	// Update the unfairness on suspend.
 	self->_updateEntityStats(entity);
+	self->waitOrder_.erase(self->waitOrder_.iterator_to(entity));
 	entity->state = ScheduleState::attached;
 	entity->migratable_ = migratable && !entity->pinned_;
 
@@ -346,9 +351,12 @@ void Scheduler::_updateQueue() {
 		// Update the unfairness reference.
 		entity->refProgress = _systemProgress;
 		entity->_refClock = _refClock;
+		entity->waitClock_ = _refClock;
+		entity->waitRunTime_ = entity->_runTime;
 		entity->state = ScheduleState::active;
 
 		_waitQueue.push(entity);
+		waitOrder_.push_back(entity);
 		_numWaiting++;
 	}
 }
@@ -541,6 +549,7 @@ bool Scheduler::_takeQueued(ScheduleEntity *entity) {
 	// The progress rate depends on _numWaiting, so account for the time up to now first.
 	_updateState();
 	_waitQueue.remove(entity);
+	waitOrder_.erase(waitOrder_.iterator_to(entity));
 	_numWaiting--;
 	numQueued_.fetch_sub(1, std::memory_order_relaxed);
 	// Credit the time that the entity waited on this CPU.
@@ -585,6 +594,15 @@ void Scheduler::_updateRunningEntity(ScheduleEntity *entity) {
 				<< " us (" << _numWaiting << " waiting threads)" << frg::endlog;
 	entity->baseUnfairness -= _numWaiting * delta_progress;
 	entity->refProgress = _systemProgress;
+
+	// Once the entity got its quantum, it waits for the next one.
+	auto runTime = static_cast<uint64_t>(_liveRuntime(entity));
+	if(runTime - entity->waitRunTime_ >= starvationQuantum) {
+		waitOrder_.erase(waitOrder_.iterator_to(entity));
+		entity->waitClock_ = _refClock;
+		entity->waitRunTime_ = runTime;
+		waitOrder_.push_back(entity);
+	}
 }
 
 void Scheduler::_updateWaitingEntity(ScheduleEntity *entity) {
