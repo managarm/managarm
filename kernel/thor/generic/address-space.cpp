@@ -345,14 +345,37 @@ coroutine<void> VirtualSpace::runAgingLoop() {
 	// It does not do one pass at a time, instead we stop when shouldContinueAging_() becomes false.
 	// nextAddress is the virtual address that we will continue at.
 	VirtualAddr nextAddress{0};
+	bool idle = false;
+	ptrdiff_t passTurnover = 0;
 	while(true) {
-		auto waitOutcome = co_await agingEvent_.async_wait_if([&] {
-			return !shouldContinueAging_();
-		}, cancelAging_);
+		bool waitOutcome;
+		if(idle) {
+			// shouldContinueAging_() still holds after an idle pass; wait until faults add turnover.
+			// Comparing against the pass's snapshot keeps raises during the pass from being lost.
+			waitOutcome = bool(co_await agingEvent_.async_wait_if([&] {
+				return agingTurnover_.load(std::memory_order_relaxed) == passTurnover;
+			}, cancelAging_));
+			idle = false;
+		}else{
+			waitOutcome = bool(co_await agingEvent_.async_wait_if([&] {
+				return !shouldContinueAging_();
+			}, cancelAging_));
+		}
 
 		if (!waitOutcome)
 			break;
 
+		// Turnover accumulates while aging waits; bound the work of one run to about the goal.
+		auto goal = workingSetGoal_();
+		auto turnover = agingTurnover_.load(std::memory_order_relaxed);
+		while(turnover > goal && !agingTurnover_.compare_exchange_weak(turnover, goal,
+				std::memory_order_relaxed))
+			;
+
+		// Only a pass over the whole space that scanned nothing proves that there is nothing to age.
+		bool fullPass = !nextAddress;
+		ptrdiff_t passScanned = 0;
+		passTurnover = agingTurnover_.load(std::memory_order_relaxed);
 		while(shouldContinueAging_()) {
 			if (logRss && !nextAddress) {
 				// Only log on wrap-around to avoid log spam.
@@ -387,13 +410,28 @@ coroutine<void> VirtualSpace::runAgingLoop() {
 
 			// Wrap-around when we reach the end of the address space.
 			if(!mapping) {
+				// Without suspension points, rescanning a space with nothing to age would spin.
 				nextAddress = 0;
+				if(fullPass && !passScanned) {
+					idle = true;
+					break;
+				}
+				fullPass = true;
+				passScanned = 0;
+				passTurnover = agingTurnover_.load(std::memory_order_relaxed);
 				continue;
 			}
 			nextAddress = mapping->address + mapping->length;
 
-			if(mapping->state.load(std::memory_order_relaxed) != MappingState::active)
+			if(mapping->state.load(std::memory_order_relaxed) != MappingState::active) {
+				// Same as in handleFault(): wait for the writer instead of spinning on this WQ.
+				// No guards are held here and only retire() waits for aging (before it locks).
+				co_await _consistencyMutex.async_lock_shared();
+				_consistencyMutex.unlock_shared();
+				// Rescan the range, since the writer may have replaced the mapping.
+				nextAddress = mapping->address;
 				continue;
+			}
 
 			bool anyRevoked;
 			{
@@ -407,6 +445,7 @@ coroutine<void> VirtualSpace::runAgingLoop() {
 						});
 				assert(ageOutcome);
 				agingTurnover_.fetch_sub(ageOutcome.value().scanned, std::memory_order_relaxed);
+				passScanned += ageOutcome.value().scanned;
 				notifyRss_(ageOutcome.value());
 				anyRevoked = ageOutcome.value().anyRevoked;
 			}
@@ -743,7 +782,17 @@ VirtualSpace::handleFault(VirtualAddr address, uint32_t faultFlags,
 	assert(currentIpl() == ipl::exceptionalWork);
 
 	PageMagazine tables;
+	bool awaitMappingChange = false;
 	while (true) {
+		if(awaitMappingChange) {
+			// Mappings leave the active state and the tree under an exclusive _consistencyMutex.
+			// Wait for it instead of spinning (the writer may run at a lower priority), but never
+			// hold it across touchRange(), which can block indefinitely.
+			co_await _consistencyMutex.async_lock_shared();
+			_consistencyMutex.unlock_shared();
+			awaitMappingChange = false;
+		}
+
 		smarter::shared_ptr<Mapping> mapping;
 		{
 			auto irq_lock = frg::guard(&irqMutex());
@@ -799,8 +848,11 @@ VirtualSpace::handleFault(VirtualAddr address, uint32_t faultFlags,
 		{
 			LocalRcuEngine::Guard exposeGuard{mapping->exposeRcu};
 
-			if (mapping->state.load(std::memory_order_relaxed) != MappingState::active)
+			if (mapping->state.load(std::memory_order_relaxed) != MappingState::active) {
+				// Wait outside of the RCU guard, since the operation awaits its barrier.
+				awaitMappingChange = true;
 				continue;
+			}
 			auto flags = mapping->flags.load(std::memory_order_relaxed);
 			// Re-check under the RCU guard: a concurrent protect() may have dropped all
 			// access and unmapped the range, so the page must not be made present again.
