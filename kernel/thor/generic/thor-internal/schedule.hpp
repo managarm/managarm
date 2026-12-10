@@ -240,7 +240,8 @@ public:
 
 private:
 	void _unschedule(bool migratable);
-	void _schedule();
+	// Picks starved for a forced slice unless it is null; then, the top of the wait queue is picked.
+	void _schedule(ScheduleEntity *starved);
 
 	// Removes the entity from the wait queue if another CPU may run it.
 	// On success, the entity is in state ScheduleState::attached.
@@ -249,6 +250,12 @@ private:
 	// Ask the load balancer for a thread that waits for another CPU and schedule it.
 	// Precondition: _scheduled is the idle task and no locks are held.
 	void _steal();
+
+	// Returns the entity that waits longest for this CPU, i.e., the first one that is not running.
+	ScheduleEntity *_longestWaiting();
+	// Returns the longest waiting entity if a forced slice is due for it.
+	// The running entity does not wait, so this is called before it is unscheduled.
+	ScheduleEntity *_starved();
 
 private:
 	// Makes the CPU of this scheduler call into checkPreemption() soon.
@@ -307,6 +314,15 @@ private:
 
 	// Start of the current timeslice.
 	uint64_t _sliceClock;
+
+	// Whether the running entity runs a forced slice, which ends starvationQuantum after _sliceClock.
+	// Protected by _mutex.
+	bool forcedSlice_ = false;
+
+	// Budget for forced slices in ns; a forced slice needs the full reserve.
+	// It refills in real time and forced slices drain it reserveDivisor times as fast.
+	// Protected by _mutex.
+	int64_t reserve_;
 
 	// Deadline of the time slice that _updatePreemption() armed, until that function sees it expire.
 	// Only accessed by this CPU.

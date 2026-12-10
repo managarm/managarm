@@ -16,6 +16,8 @@ inline ostrace::Counter selfCallIpisReceivedCounter{"thor.ipi.self-call.received
 // Idle stealing: CPUs that looked for a thread to steal before going idle, and successful steals.
 inline ostrace::Counter stealAttemptsCounter{"thor.sched.steal-attempts"};
 inline ostrace::Counter stealsCounter{"thor.sched.steals"};
+// Slices that entities got since they waited for too long, see Scheduler::_starved().
+inline ostrace::Counter forcedSlicesCounter{"thor.sched.forced-slices"};
 // Pings delivered by tryPingIdle() instead of an IPI.
 inline ostrace::Counter pingIpisElidedCounter{"thor.ipi.ping.elided"};
 
