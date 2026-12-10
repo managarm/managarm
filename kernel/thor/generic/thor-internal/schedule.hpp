@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include <frg/list.hpp>
+#include <frg/optional.hpp>
 #include <frg/pairing_heap.hpp>
 #include <frg/spinlock.hpp>
 #include <thor-internal/cpu-data.hpp>
@@ -306,6 +307,10 @@ private:
 
 	// Start of the current timeslice.
 	uint64_t _sliceClock;
+
+	// Deadline of the time slice that _updatePreemption() armed, until that function sees it expire.
+	// Only accessed by this CPU.
+	frg::optional<uint64_t> sliceDeadline_;
 
 	// This variables stores sum{t = 0, ... T} w(t)/n(t).
 	// This allows us to easily track u_p(T) for all waiting processes.

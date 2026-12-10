@@ -289,7 +289,8 @@ int64_t Scheduler::_liveRuntime(const ScheduleEntity *entity) {
 }
 
 void Scheduler::suppressRenewalUntilInterrupt() {
-	if (getPreemptionDeadline())
+	// Once the timer fired, the preemption check that it requested must not be suppressed.
+	if (sliceDeadline_ && getPreemptionDeadline())
 		_mustCallPreemption = false;
 }
 
@@ -426,8 +427,7 @@ void Scheduler::forceReschedule(bool migratable) {
 		_sliceClock = _refClock;
 		_mustCallPreemption = false;
 
-		if(!getPreemptionDeadline())
-			_updatePreemption();
+		_updatePreemption();
 	}
 
 	currentRunnable()->invoke();
@@ -439,8 +439,7 @@ void Scheduler::renewSchedule() {
 
 	_mustCallPreemption = false;
 
-	if(!getPreemptionDeadline())
-		_updatePreemption();
+	_updatePreemption();
 }
 
 ScheduleEntity *Scheduler::currentRunnable() {
@@ -565,21 +564,32 @@ void Scheduler::_updatePreemption() {
 	if(disablePreemption)
 		return;
 
-	// Disable preemption if there are no other threads.
-	if(_waitQueue.empty())
-		return;
+	auto wantSlice = [this] () -> bool {
+		// Disable preemption if there are no other threads.
+		if(_waitQueue.empty())
+			return false;
 
-	// If there was no current entity, we would have rescheduled.
-	assert(_current);
-	assert(_current->type() == ScheduleType::regular);
-	assert(_current->state == ScheduleState::active);
+		// If there was no current entity, we would have rescheduled.
+		assert(_current);
+		assert(_current->type() == ScheduleType::regular);
+		assert(_current->state == ScheduleState::active);
 
-	// Disable preemption if we have higher priority.
-	// Lower priority is only possible after a setPriority(), which requests a preemption check.
-	if(ScheduleEntity::orderPriority(_current, _waitQueue.top()) < 0)
-		return;
+		// Disable preemption if we have higher priority.
+		// Lower priority is only possible after a setPriority(), which requests a preemption check.
+		if(ScheduleEntity::orderPriority(_current, _waitQueue.top()) < 0)
+			return false;
 
-	setPreemptionDeadline(getClockNanos() + sliceGranularity);
+		return true;
+	};
+
+	// An armed slice is kept until it expires since arming it again would postpone the preemption.
+	auto now = getClockNanos();
+	if(sliceDeadline_ && now >= *sliceDeadline_)
+		sliceDeadline_ = frg::null_opt;
+	if(!sliceDeadline_ && wantSlice())
+		sliceDeadline_ = now + sliceGranularity;
+
+	setPreemptionDeadline(sliceDeadline_);
 }
 
 void Scheduler::_updateRunningEntity(ScheduleEntity *entity) {
