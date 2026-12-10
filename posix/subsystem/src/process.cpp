@@ -224,6 +224,7 @@ async::result<std::shared_ptr<VmContext>> VmContext::clone(
 
 			Area copy;
 			copy.copyOnWrite = area.copyOnWrite;
+			copy.mayWrite = area.mayWrite;
 			copy.areaSize = area.areaSize;
 			copy.nativeFlags = area.nativeFlags;
 			copy.fileView = area.fileView.dup();
@@ -285,6 +286,7 @@ auto VmContext::splitAreaOn_(uintptr_t addr, size_t size) ->
 			Area right;
 			right.copyOnWrite = area.copyOnWrite;
 			right.serverOwned = area.serverOwned;
+			right.mayWrite = area.mayWrite;
 			right.areaSize = area.areaSize - (addr - base);
 			right.nativeFlags = area.nativeFlags;
 			right.fileView = area.fileView.dup();
@@ -310,7 +312,8 @@ auto VmContext::splitAreaOn_(uintptr_t addr, size_t size) ->
 async::result<frg::expected<Error, void *>>
 VmContext::mapFile(uintptr_t hint, helix::UniqueDescriptor memory,
 		smarter::shared_ptr<File, FileHandle> file,
-		intptr_t offset, size_t size, bool copyOnWrite, uint32_t nativeFlags) {
+		intptr_t offset, size_t size, bool copyOnWrite, uint32_t nativeFlags,
+		bool mayWrite) {
 	size_t alignedSize = (size + kHelPageSize - 1) & ~size_t(kHelPageSize - 1);
 
 	// Files of replaced areas are dropped after unlocking since that can close them.
@@ -342,6 +345,7 @@ VmContext::mapFile(uintptr_t hint, helix::UniqueDescriptor memory,
 
 	Area area;
 	area.copyOnWrite = copyOnWrite;
+	area.mayWrite = mayWrite;
 	area.areaSize = alignedSize;
 	area.nativeFlags = nativeFlags;
 	area.fileView = std::move(memory);
@@ -427,6 +431,7 @@ async::result<void *> VmContext::remapFile(void *oldPointer,
 	Area area;
 	area.copyOnWrite = it->second.copyOnWrite;
 	area.serverOwned = it->second.serverOwned;
+	area.mayWrite = it->second.mayWrite;
 	area.areaSize = alignedNewSize;
 	area.nativeFlags = it->second.nativeFlags;
 	area.fileView = std::move(it->second.fileView);
@@ -475,6 +480,22 @@ VmContext::protectFile(void *pointer, size_t size, uint32_t protectionFlags) {
 
 	co_await _mutex.async_lock();
 	frg::unique_lock lock{frg::adopt_lock, _mutex};
+
+	// Check if the range can be remapped as write.
+	if(protectionFlags & kHelMapProtWrite) {
+		auto it = _areaTree.upper_bound(address);
+		if(it != _areaTree.begin())
+			it = std::prev(it);
+
+		for(; it != _areaTree.end() && it->first < address + alignedSize; ++it) {
+			const auto &[base, area] = *it;
+			if(base + area.areaSize <= address)
+				continue;
+
+			if(!area.mayWrite)
+				co_return std::unexpected{Error::accessDenied};
+		}
+	}
 
 	helix::ProtectMemory protect;
 	auto &&submit = helix::submitProtectMemory(_space, &protect,

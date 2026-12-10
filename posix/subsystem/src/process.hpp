@@ -85,7 +85,8 @@ struct VmContext {
 	// TODO: Pass abstract instead of hel flags to this function?
 	async::result<frg::expected<Error, void *>> mapFile(uintptr_t hint, helix::UniqueDescriptor memory,
 			smarter::shared_ptr<File, FileHandle> file,
-			intptr_t offset, size_t size, bool copyOnWrite, uint32_t nativeFlags);
+			intptr_t offset, size_t size, bool copyOnWrite, uint32_t nativeFlags,
+			bool mayWrite = true);
 
 	async::result<void *> remapFile(void *old_pointer, size_t old_size, size_t new_size);
 
@@ -105,6 +106,7 @@ private:
 		bool copyOnWrite;
 		// Set for areas of mapServerArea().
 		bool serverOwned = false;
+		bool mayWrite = true;
 		size_t areaSize;
 		uint32_t nativeFlags;
 		helix::UniqueDescriptor fileView;

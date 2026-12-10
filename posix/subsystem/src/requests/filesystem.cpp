@@ -1585,6 +1585,7 @@ HandleRequest::operator()(managarm::posix::OpenAtRequest &&req,
 		co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::FILE_NOT_FOUND);
 		co_return {};
 	}
+	file->setAccessMode(semantic_flags);
 
 	auto pg = self->pgPointer();
 	if(file->isTerminal() &&
