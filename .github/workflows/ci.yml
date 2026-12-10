@@ -380,7 +380,8 @@ jobs:
           - cache-generic
           - cache-arch
           - build-package
-        runs-on: ubuntu-24.04
+        # QEMU before 9.2 keeps raising STIP after stimecmp is set to UINT64_MAX, which hangs riscv64.
+        runs-on: ubuntu-26.04
         steps:
           - name: Permit unprivileged user namespaces
             run: |
@@ -396,7 +397,7 @@ jobs:
             run: |
                 set -x
                 sudo apt-get update
-                sudo apt-get install qemu-system-x86 qemu-system-arm qemu-system-misc
+                sudo apt-get install qemu-system-x86 qemu-system-arm qemu-system-riscv
                 pip3 install xbstrap y4
                 xbstrap prereqs cbuildrt xbps
           - name: Restore rootfs cache
