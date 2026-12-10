@@ -21,7 +21,7 @@ pub enum Error {
     ProtocolViolation,
     /// A message could not be encoded or decoded.
     #[error("malformed message: {0}")]
-    Malformed(#[from] std::io::Error),
+    Malformed(#[from] bragi::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

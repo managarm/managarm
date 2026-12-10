@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 async-lock = "3"
-bragi = "0.3"
+bragi = "0.4"
 hel.workspace = true
 hel-sys.workspace = true
 managarm.workspace = true

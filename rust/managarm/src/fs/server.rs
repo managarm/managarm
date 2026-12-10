@@ -30,10 +30,10 @@ pub enum ServeError {
     Shutdown,
     /// A received message could not be decoded (a protocol violation).
     #[error("malformed message: {0}")]
-    Malformed(std::io::Error),
+    Malformed(bragi::Error),
     /// A response could not be encoded.
     #[error("failed to encode a response: {0}")]
-    Encode(#[from] std::io::Error),
+    Encode(#[from] bragi::Error),
     /// A Hel transport operation failed.
     #[error("transport operation failed: {0}")]
     Transport(#[from] hel::Error),

@@ -11,7 +11,7 @@ pub enum Error {
     /// The device sent a response that does not follow the protocol.
     Malformed,
     HelError(hel::Error),
-    IoError(std::io::Error),
+    IoError(bragi::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -60,8 +60,8 @@ impl From<hel::Error> for Error {
     }
 }
 
-impl From<std::io::Error> for Error {
-    fn from(err: std::io::Error) -> Self {
+impl From<bragi::Error> for Error {
+    fn from(err: bragi::Error) -> Self {
         Error::IoError(err)
     }
 }

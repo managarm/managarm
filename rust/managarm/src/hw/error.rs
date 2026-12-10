@@ -15,7 +15,7 @@ pub enum Error {
     #[error(transparent)]
     HelError(#[from] hel::Error),
     #[error(transparent)]
-    IoError(#[from] std::io::Error),
+    IoError(#[from] bragi::Error),
 }
 
 impl From<Errors> for Error {

@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
-bragi = "0.3"
+bragi = "0.4"
 event-listener = "5.4"
 hel.workspace = true
 hel-sys.workspace = true
