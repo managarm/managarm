@@ -461,9 +461,8 @@ coroutine<frg::expected<Error, VirtualAddr>>
 VirtualSpace::map(smarter::borrowed_ptr<MemorySlice> slice,
 		VirtualAddr address, size_t offset, size_t length, uint32_t flags) {
 	assert(currentIpl() == ipl::exceptionalWork);
-	assert(length);
 
-	if(!isPageAlignedRange(address, length))
+	if(!length || !isPageAlignedRange(address, length))
 		co_return Error::illegalArgs;
 	// Splitting a held lock with the mapping needs page-aligned view ranges (see holdsLock).
 	if(offset & (kPageSize - 1))
