@@ -72,6 +72,15 @@ struct DeviceType {
 
 	bool hasScrollWheel = false;
 	bool has5Buttons = false;
+
+	// The keyboard ID was translated by the controller.
+	bool translated = false;
+};
+
+struct ScancodeSetInfo {
+	int set;
+	// The reply was translated by the controller.
+	bool translated;
 };
 
 struct Controller {
@@ -107,6 +116,11 @@ struct Controller {
 
 		mbus_ng::EntityId mbusParent() const {
 			return _controller->mbusParent_;
+		}
+
+		// The controller only translates data from the first port.
+		bool translated() const {
+			return _port == 0 && _controller->_translated;
 		}
 
 		void pushByte(uint8_t byte);
@@ -148,7 +162,7 @@ struct Controller {
 		async::result<frg::expected<Ps2Error>>
 		submitCommand(device_cmd::SetScancodeSet tag, int set);
 
-		async::result<frg::expected<Ps2Error, int>>
+		async::result<frg::expected<Ps2Error, ScancodeSetInfo>>
 		submitCommand(device_cmd::GetScancodeSet tag);
 
 		async::detached processReports();
@@ -200,6 +214,7 @@ private:
 	std::array<Port *, 2> _ports{};
 	bool _hasSecondPort = true;
 	bool _portsOwnData = false;
+	bool _translated = false;
 
 	std::shared_ptr<protocols::hw::Device> _hwDevice;
 	mbus_ng::EntityId mbusParent_;

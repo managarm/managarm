@@ -174,13 +174,13 @@ async::detached Controller::init() {
 	_hasSecondPort = (configuration & (1 << 5)) && _hasSecondPort;
 
 	configuration |= 0b11; // enable interrupts
-	configuration &= ~(1 << 6); // disable translation
 	configuration &= ~(1 << 4); // ensure that the keyboard is not disabled
 
-	submitCommand(controller_cmd::SetByte0{}, configuration);
+	// Keep translation enabled since disabling it confuses some ECs
+	_translated = configuration & (1 << 6);
+	std::println("ps2-hid: Controller translation is {}", _translated ? "enabled" : "disabled");
 
-	// ensure that translation is indeed disabled
-	assert(!(submitCommand(controller_cmd::GetByte0{}) & (1 << 6)));
+	submitCommand(controller_cmd::SetByte0{}, configuration);
 
 	// From this point on, data read from the data port belongs to the device.
 	_portsOwnData = true;
@@ -389,30 +389,54 @@ int scanSet2NoPrefix(uint8_t data);
 int scanSet2E0(uint8_t data);
 
 async::result<void> Controller::KbdDevice::run() {
-	// Set scancode set 2.
-	auto res1 = co_await submitCommand(device_cmd::SetScancodeSet{}, 2);
-	if(res1) {
-		// Make sure it is used.
-		auto res2 = co_await submitCommand(device_cmd::GetScancodeSet{});
-		if (!res2) {
-			// Some keyboards don't seem to support this command, e.g. the
-			// built-in keyboard in my laptop (qookie).
-			// Sucks, but what can you do. Linux just assumes 2 in this case.
-			_codeSet = 2;
-		} else {
-			if (res2.value() != 1 && res2.value() != 2) {
-				std::cout << std::format("\e[31m"
-					"ps2-hid: Keyboard supports neither scancode set 1 nor 2, returns 0x{:x}"
-					"\e[39m\n", res2.value());
+	// Some controllers (e.g. laptop ECs) translate even though translation is disabled
+	// in the configuration byte. Translated replies to Identify or GetScancodeSet reveal this.
+	bool translated = _port->translated() || _port->deviceType().translated;
+	int set = 2;
+
+	// Like Linux, leave a translated keyboard in its default set 2.
+	if (!translated) {
+		// Set scancode set 2.
+		auto res1 = co_await submitCommand(device_cmd::SetScancodeSet{}, 2);
+		if(res1) {
+			// Make sure it is used.
+			auto res2 = co_await submitCommand(device_cmd::GetScancodeSet{});
+			if (res2) {
+				set = res2.value().set;
+				translated = res2.value().translated;
+			} else if (res2.error() == Ps2Error::invalid) {
 				co_return;
 			}
-			_codeSet = res2.value();
+			// Otherwise, the keyboard does not support this command, e.g. the
+			// built-in keyboard in my laptop (qookie).
+			// Sucks, but what can you do. Linux just assumes 2 in this case.
 		}
-	} else {
-		_codeSet = 2;
 	}
 
-	//setup evdev stuff
+	if (set != 1 && set != 2) {
+		std::cout << std::format("\e[31m"
+			"ps2-hid: Keyboard supports neither scancode set 1 nor 2, uses set {}"
+			"\e[39m\n", set);
+		co_return;
+	}
+
+	if (translated) {
+		// Translating anything but set 2 yields garbage.
+		if (set != 2) {
+			std::cout << std::format("\e[31m"
+				"ps2-hid: Controller translates scancode set {}, which is unsupported"
+				"\e[39m\n", set);
+			co_return;
+		}
+		if (!_port->translated())
+			std::println("ps2-hid: Controller translates scancodes despite translation being disabled");
+		// The controller translates set 2 into set 1.
+		_codeSet = 1;
+	} else {
+		_codeSet = set;
+	}
+
+	// setup evdev stuff
 	_evDev = std::make_shared<EventDevice>("PS/2 keyboard");
 
 	// libevdev drops codes that are not advertised, so derive the advertised keys from the tables.
@@ -1055,8 +1079,11 @@ static DeviceType determineTypeById(uint16_t id) {
 		return DeviceType{.mouse = true, .hasScrollWheel = true};
 	if (id == 0x4)
 		return DeviceType{.mouse = true, .has5Buttons = true};
-	if (id == 0xAB41 || id == 0xABC1 || id == 0xAB83 || id == 0xAB84)
+	if (id == 0xAB83 || id == 0xAB84)
 		return DeviceType{.keyboard = true};
+	// The IDs above as translated by the controller.
+	if (id == 0xAB41 || id == 0xABC1 || id == 0xAB54)
+		return DeviceType{.keyboard = true, .translated = true};
 
 	printf("ps2-hid: unknown device id %04x, please submit a bug report\n", id);
 	return DeviceType{}; // we assume nothing
@@ -1246,7 +1273,7 @@ Controller::KbdDevice::submitCommand(device_cmd::SetScancodeSet, int set) {
 	co_return {};
 }
 
-async::result<frg::expected<Ps2Error, int>>
+async::result<frg::expected<Ps2Error, ScancodeSetInfo>>
 Controller::KbdDevice::submitCommand(device_cmd::GetScancodeSet) {
 	auto cmdResp = co_await _port->transferByte(0xF0);
 	if (!cmdResp)
@@ -1271,14 +1298,23 @@ Controller::KbdDevice::submitCommand(device_cmd::GetScancodeSet) {
 		co_return Ps2Error::timeout;
 
 	switch(setResp.value()) {
+		case 0x01:
+			co_return ScancodeSetInfo{.set = 1, .translated = false};
+		case 0x02:
+			co_return ScancodeSetInfo{.set = 2, .translated = false};
+		case 0x03:
+			co_return ScancodeSetInfo{.set = 3, .translated = false};
+		// Replies as translated by the controller.
 		case 0x43:
-			co_return 1;
+			co_return ScancodeSetInfo{.set = 1, .translated = true};
 		case 0x41:
-			co_return 2;
+			co_return ScancodeSetInfo{.set = 2, .translated = true};
 		case 0x3f:
-			co_return 3;
+			co_return ScancodeSetInfo{.set = 3, .translated = true};
 		default:
-			co_return setResp.value();
+			printf("ps2-hid: Unexpected GetScancodeSet reply on port %d: 0x%02x\n",
+					_port->getIndex(), setResp.value());
+			co_return Ps2Error::invalid;
 	}
 }
 
