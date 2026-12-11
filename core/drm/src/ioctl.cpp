@@ -1202,7 +1202,7 @@ struct drm_core::File::HandleIoctl {
 			blob_data.resize(req.drm_blob_size());
 
 			auto [recv_buffer] = co_await helix_ng::exchangeMsgs(conversation,
-				helix_ng::recvBuffer(blob_data.data(), sizeof(drm_mode_modeinfo))
+				helix_ng::recvBuffer(blob_data.data(), blob_data.size())
 			);
 			HEL_CHECK(recv_buffer.error());
 
