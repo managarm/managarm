@@ -1932,7 +1932,7 @@ HEL_C_LINKAGE HelError helYield();
 
 //! Kill a thread.
 //!
-//! Cancels blocking operations of the thread
+//! Cancels blocking operations of the thread (including faults during system calls, which then fail)
 //! and suspends it with ::kHelObserveKill, from which it cannot be resumed.
 //! If the thread is suspended already, the kill takes effect once it is resumed.
 //!
