@@ -684,9 +684,9 @@ ClientFileTable::ClientFileTable(std::shared_ptr<FileContext> fileContext,
 		std::shared_ptr<VmContext> vmContext)
 : fileContext_{std::move(fileContext)}, vmContext_{std::move(vmContext)} {
 	HelHandle memory;
-	HEL_CHECK(helAllocateMemory(core::getProcessHierarchy(), kHelPageSize, 0, nullptr, &memory));
+	HEL_CHECK(helAllocateMemory(core::getProcessHierarchy(), fileTableMemorySize, 0, nullptr, &memory));
 	memory_ = helix::UniqueDescriptor(memory);
-	window_ = helix::Mapping{memory_, 0, kHelPageSize};
+	window_ = helix::Mapping{memory_, 0, fileTableMemorySize};
 }
 
 ClientFileTable::~ClientFileTable() {
@@ -699,13 +699,13 @@ ClientFileTable::~ClientFileTable() {
 	if(vmContext_.use_count() == 1)
 		return;
 
-	for(uint64_t fd = 0; fd < FileContext::maxFileDescriptors; fd++) {
-		if(table_()[fd])
-			closeClientDescriptor(vmContext_->getUniverse(), table_()[fd]);
+	for(uint64_t fd = 0; fd < fileTableSize; fd++) {
+		if(table_()[fd].handle)
+			closeClientDescriptor(vmContext_->getUniverse(), table_()[fd].handle);
 	}
 	if(clientAddress_) {
 		async::detach([] (std::shared_ptr<VmContext> vmContext, void *table) -> async::result<void> {
-			co_await vmContext->unmapFile(table, kHelPageSize);
+			co_await vmContext->unmapFile(table, fileTableMemorySize);
 		}(std::move(vmContext_), clientAddress_));
 	}
 }
@@ -730,12 +730,12 @@ async::result<std::shared_ptr<ClientFileTable>> FileContext::createClientTable(
 		std::shared_ptr<FileContext> context, std::shared_ptr<VmContext> vmContext) {
 	auto clientTable = std::make_shared<ClientFileTable>(context, vmContext);
 	clientTable->clientAddress_ = co_await vmContext->mapServerArea(clientTable->memory_,
-			kHelPageSize, kHelMapProtRead);
+			fileTableMemorySize, kHelMapProtRead);
 
 	std::lock_guard lock{context->_mutex};
 	for(auto &[fd, descriptor] : context->_fileTable)
-		clientTable->table_()[fd] = transferPassthroughLane(descriptor.file.get(),
-				vmContext->getUniverse());
+		clientTable->writeEntry_(fd, transferPassthroughLane(descriptor.file.get(),
+				vmContext->getUniverse()));
 	context->clientTables_.push_back(clientTable.get());
 	co_return clientTable;
 }
@@ -745,6 +745,23 @@ FileContext::~FileContext() {
 		std::cout << "\e[33mposix: FileContext is destructed\e[39m" << std::endl;
 }
 
+HelHandle ClientFileTable::writeEntry_(int fd, HelHandle handle) {
+	auto slot = &table_()[fd];
+	auto replaced = slot->handle;
+	// Clients read the slot without locking; the seqlock (odd while updating) keeps handle and
+	// personality consistent with each other.
+	auto seq = slot->sequence;
+	__atomic_store_n(&slot->sequence, seq + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	__atomic_store_n(&slot->handle, handle, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot->fdPersonality,
+			handle ? uint64_t{posix::fdPersonalityDefault} : uint64_t{0}, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot->reserved, uint64_t{0}, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	__atomic_store_n(&slot->sequence, seq + 2, __ATOMIC_RELAXED);
+	return replaced;
+}
+
 void FileContext::updateClientTables_(int fd, File *file) {
 	for(auto clientTable : clientTables_) {
 		auto universe = clientTable->vmContext_->getUniverse();
@@ -752,7 +769,7 @@ void FileContext::updateClientTables_(int fd, File *file) {
 		if(file)
 			handle = transferPassthroughLane(file, universe);
 		// The process never sees an empty entry when a file is replaced.
-		auto replaced = std::exchange(clientTable->table_()[fd], handle);
+		auto replaced = clientTable->writeEntry_(fd, handle);
 		if(replaced)
 			closeClientDescriptor(universe, replaced);
 	}

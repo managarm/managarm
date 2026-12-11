@@ -7,9 +7,6 @@
 namespace helix {
 
 HelHandle handleForFd(int fd) {
-	if (fd >= 512)
-		return 0;
-
 	posix::ManagarmProcessData data;
 	HEL_CHECK(helSyscall2(
 		kHelCallSuper + posix::superGetProcessData,
@@ -17,7 +14,11 @@ HelHandle handleForFd(int fd) {
 		sizeof(posix::ManagarmProcessData)
 	));
 
-	return reinterpret_cast<HelHandle *>(data.fileTable)[fd];
+	if (static_cast<size_t>(fd) >= data.fileTableSize)
+		return 0;
+
+	// Reading only the handle does not require the seqlock; a relaxed load suffices.
+	return __atomic_load_n(&data.fileTable[fd].handle, __ATOMIC_RELAXED);
 }
 
 } // namespace helix

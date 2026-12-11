@@ -20,11 +20,27 @@ struct ThreadPage {
 	HelHandle queueHandle;
 };
 
+// Personalities of file descriptors, stored in FdSlot::fdPersonality.
+// They select how a descriptor's lane has to be talked to (e.g., to disambiguate ioctl requests).
+enum FdPersonality {
+	fdPersonalityDefault = 1,
+};
+
+// One entry of the shared file descriptor table. The sequence number acts as a
+// seqlock so that readers can observe a consistent descriptor while it is updated.
+struct FdSlot {
+	uint64_t sequence;
+	HelHandle handle;
+	uint64_t fdPersonality;
+	uint64_t reserved;
+};
+
 struct ManagarmProcessData {
 	HelHandle posixLane;
 	HelHandle mbusLane;
 	ThreadPage *threadPage;
-	HelHandle *fileTable;
+	FdSlot *fileTable;
+	size_t fileTableSize;
 	void *clockTrackerPage;
 	HelHandle hierarchyHandle;
 };
