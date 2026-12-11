@@ -459,6 +459,10 @@ struct SignalItem {
 	frg::default_list_hook<SignalItem> hook_;
 };
 
+// SIGKILL and SIGSTOP can neither be blocked nor be caught or ignored.
+inline constexpr uint64_t unblockableSignals
+		= (UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1));
+
 using PollSignalResult = std::tuple<uint64_t, uint64_t>;
 using CheckSignalResult = std::tuple<uint64_t, uint64_t>;
 
@@ -731,7 +735,7 @@ public:
 	std::shared_ptr<ProcessGroup> pgPointer();
 
 	void setSignalMask(uint64_t mask) {
-		_signalMask.store(mask, std::memory_order_relaxed);
+		_signalMask.store(mask & ~unblockableSignals, std::memory_order_relaxed);
 	}
 
 	uint64_t signalMask() {

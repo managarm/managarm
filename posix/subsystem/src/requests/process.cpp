@@ -540,7 +540,8 @@ HandleRequest::operator()(managarm::posix::SigactionRequest &&req,
 
 	managarm::posix::SigactionResponse resp;
 
-	if(req.sig_number() <= 0 || req.sig_number() > 64) {
+	if(req.sig_number() <= 0 || req.sig_number() > 64
+			|| (req.mode() && (unblockableSignals & (UINT64_C(1) << (req.sig_number() - 1))))) {
 		resp.set_error(managarm::posix::Errors::ILLEGAL_ARGUMENTS);
 		auto [send_resp] = co_await helix_ng::exchangeMsgs(conversation,
 			helix_ng::sendBragiHeadOnly(resp, frg::stl_allocator{})
