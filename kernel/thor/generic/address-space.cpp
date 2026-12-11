@@ -465,6 +465,9 @@ VirtualSpace::map(smarter::borrowed_ptr<MemorySlice> slice,
 
 	if(!isPageAlignedRange(address, length))
 		co_return Error::illegalArgs;
+	// Splitting a held lock with the mapping needs page-aligned view ranges (see holdsLock).
+	if(offset & (kPageSize - 1))
+		co_return Error::illegalArgs;
 
 	size_t endOffset;
 	if (!(frg::safe_int{offset} + frg::safe_int{length}).into(endOffset))

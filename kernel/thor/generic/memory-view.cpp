@@ -2665,11 +2665,14 @@ void ManagedSpace::_erasePage(ManagedPage *page) {
 
 // Note: Neither offset nor size are necessarily multiples of the page size.
 Error ManagedSpace::lockPages(uintptr_t offset, size_t size) {
+	auto pages = pagesCovering(offset, size);
+	if(!pages)
+		return pages.error();
+
 	auto irq_lock = frg::guard(&irqMutex());
 	auto lock = frg::guard(&mutex);
 
-	for(size_t pg = 0; pg < size; pg += kPageSize) {
-		size_t index = (offset + pg) / kPageSize;
+	for(auto index = pages->first; index < pages->end; index++) {
 		if(!isSwapSpace) {
 			lockPage(findOrInsertPage(index));
 			continue;
@@ -2678,8 +2681,8 @@ Error ManagedSpace::lockPages(uintptr_t offset, size_t size) {
 		auto pit = findPage(index);
 		if(!pit || !isHandedToManager(pit)) {
 			// Unwind the locks we already took.
-			for(size_t upg = 0; upg < pg; upg += kPageSize)
-				_unlockSlot(findPage((offset + upg) / kPageSize));
+			for(auto uindex = pages->first; uindex < index; uindex++)
+				_unlockSlot(findPage(uindex));
 			return Error::fault;
 		}
 		_lockSlot(pit);
@@ -2689,13 +2692,16 @@ Error ManagedSpace::lockPages(uintptr_t offset, size_t size) {
 
 // Note: Neither offset nor size are necessarily multiples of the page size.
 void ManagedSpace::unlockPages(uintptr_t offset, size_t size) {
+	auto pages = pagesCovering(offset, size);
+	// Otherwise, lockPages() would have failed.
+	assert(pages);
+
 	bool raiseDiscard = false;
 	{
 		auto irq_lock = frg::guard(&irqMutex());
 		auto lock = frg::guard(&mutex);
 
-		for(size_t pg = 0; pg < size; pg += kPageSize) {
-			size_t index = (offset + pg) / kPageSize;
+		for(auto index = pages->first; index < pages->end; index++) {
 			auto pit = findPage(index);
 			assert(pit);
 			if(isSwapSpace) {
@@ -3874,13 +3880,15 @@ Error SwappableMemory::lockRange(uintptr_t offset, size_t size) {
 
 		if(offset > _length || size > _length - offset)
 			return Error::bufferTooSmall;
+		// Cannot fail: the range is within _length.
+		auto pages = pagesCovering(offset, size);
+		assert(pages);
 
-		for(size_t pg = 0; pg < size; pg += kPageSize) {
-			auto index = (offset + pg) >> kPageShift;
+		for(auto index = pages->first; index < pages->end; index++) {
 			auto page = _translate(index);
 			if(!page) {
 				// The page cannot be allocated, unwind the locks we already took.
-				_unlockPagesLocked(offset, pg, raiseDiscard);
+				_unlockPagesLocked({pages->first, index}, raiseDiscard);
 				result = Error::noMemory;
 				break;
 			}
@@ -3892,9 +3900,8 @@ Error SwappableMemory::lockRange(uintptr_t offset, size_t size) {
 	return result;
 }
 
-void SwappableMemory::_unlockPagesLocked(uintptr_t offset, size_t size, bool &raiseDiscard) {
-	for(size_t pg = 0; pg < size; pg += kPageSize) {
-		auto index = (offset + pg) >> kPageShift;
+void SwappableMemory::_unlockPagesLocked(PageRange pages, bool &raiseDiscard) {
+	for(auto index = pages.first; index < pages.end; index++) {
 		auto tit = _table.find(index);
 		assert(tit);
 		_space->unlockPage(*tit, raiseDiscard);
@@ -3908,7 +3915,9 @@ void SwappableMemory::unlockRange(uintptr_t offset, size_t size) {
 		auto lock = frg::guard(&_space->mutex);
 
 		assert(offset + size <= _length);
-		_unlockPagesLocked(offset, size, raiseDiscard);
+		auto pages = pagesCovering(offset, size);
+		assert(pages);
+		_unlockPagesLocked(*pages, raiseDiscard);
 	}
 	if(raiseDiscard)
 		_space->_discardEvent.raise();
@@ -4510,19 +4519,22 @@ coroutine<frg::expected<Error, smarter::shared_ptr<MemoryView>>> CopyOnWriteMemo
 Error CopyOnWriteMemory::lockRange(uintptr_t offset, size_t size) {
 	if(offset > _length || size > _length - offset)
 		return Error::bufferTooSmall;
+	// Cannot fail: the range is within _length.
+	auto pages = pagesCovering(offset, size);
+	assert(pages);
 
 	auto irqLock = frg::guard(&irqMutex());
 	auto lock = frg::guard(&_mutex);
 
-	for(size_t pg = 0; pg < size; pg += kPageSize) {
-		auto it = _ownedPages.find((offset + pg) >> kPageShift);
+	for(auto index = pages->first; index < pages->end; index++) {
+		auto it = _ownedPages.find(index);
 		if(it) {
 			auto page = *it;
 			_lockPage(page.get());
 		}else{
 			auto cowPage = smarter::allocate_shared<CowPage>(*kernelAlloc);
 			cowPage->lockCount = 1;
-			it = _ownedPages.insert((offset + pg) >> kPageShift);
+			it = _ownedPages.insert(index);
 			*it = cowPage;
 		}
 	}
@@ -4531,13 +4543,17 @@ Error CopyOnWriteMemory::lockRange(uintptr_t offset, size_t size) {
 }
 
 void CopyOnWriteMemory::unlockRange(uintptr_t offset, size_t size) {
+	auto pages = pagesCovering(offset, size);
+	// Otherwise, lockRange() would have failed.
+	assert(pages);
+
 	bool raiseDiscard = false;
 	{
 		auto irqLock = frg::guard(&irqMutex());
 		auto lock = frg::guard(&_mutex);
 
-		for(size_t pg = 0; pg < size; pg += kPageSize) {
-			auto it = _ownedPages.find((offset + pg) >> kPageShift);
+		for(auto index = pages->first; index < pages->end; index++) {
+			auto it = _ownedPages.find(index);
 			assert(it);
 			auto page = *it;
 			_unlockPage(page.get(), raiseDiscard);
