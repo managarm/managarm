@@ -11,7 +11,18 @@
 #include "debug.hpp"
 #include "gfx.hpp"
 
-void convertDrmModeInfo(drm_mode_modeinfo &r, LilModeInfo &lil) {
+namespace {
+
+// The connection states of libdrm's drmModeConnection.
+constexpr uint32_t connectorConnected = 1;
+constexpr uint32_t connectorDisconnected = 2;
+
+// lil's sync polarities, as read from the EDID.
+constexpr int lilSyncUnspecified = 0;
+constexpr int lilSyncNegative = 1;
+
+drm_mode_modeinfo toDrmMode(const LilModeInfo &lil) {
+	drm_mode_modeinfo r{};
 	r.clock = lil.clock;
 	r.hdisplay = static_cast<uint16_t>(lil.hactive);
 	r.hsync_start = static_cast<uint16_t>(lil.hsyncStart);
@@ -21,7 +32,24 @@ void convertDrmModeInfo(drm_mode_modeinfo &r, LilModeInfo &lil) {
 	r.vsync_start = static_cast<uint16_t>(lil.vsyncStart);
 	r.vsync_end = static_cast<uint16_t>(lil.vsyncEnd);
 	r.vtotal = static_cast<uint16_t>(lil.vtotal);
+
+	uint64_t pixels = uint64_t{r.htotal} * r.vtotal;
+	if (pixels)
+		r.vrefresh = static_cast<uint32_t>((uint64_t{r.clock} * 1000 + pixels / 2) / pixels);
+
+	// Without a polarity in the EDID, keep what was reported before lil knew it.
+	r.flags |= lil.hsyncPolarity == lilSyncNegative ? DRM_MODE_FLAG_NHSYNC : DRM_MODE_FLAG_PHSYNC;
+	r.flags |= lil.vsyncPolarity == lilSyncNegative || lil.vsyncPolarity == lilSyncUnspecified
+	               ? DRM_MODE_FLAG_NVSYNC
+	               : DRM_MODE_FLAG_PVSYNC;
+
+	r.type = DRM_MODE_TYPE_DRIVER;
+	auto name = std::to_string(r.hdisplay) + "x" + std::to_string(r.vdisplay);
+	strncpy(r.name, name.c_str(), sizeof(r.name) - 1);
+	return r;
 }
+
+} // namespace
 
 void convertLilModeInfo(LilModeInfo &r, drm_mode_modeinfo &drm) {
 	r.clock = drm.clock;
@@ -94,13 +122,12 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 	for (size_t i = 0; i < _gpu->num_connectors; i++) {
 		LilConnector *lil_con = &_gpu->connectors[i];
 
-		if constexpr (logLilVerbose) {
+		if constexpr (logLilVerbose)
 			printf("gfx/intel-lil: Connector %zd, ID: %u\n", i, lil_con->id);
 
-			if (!lil_con->is_connected) {
-				printf(" cannot be used!\n");
-				continue;
-			}
+		if (!lil_con->is_connected) {
+			printf("gfx/intel-lil: Connector ID %u cannot be used!\n", lil_con->id);
+			continue;
 		}
 
 		LilCrtc *lil_crtc = lil_con->crtc;
@@ -141,89 +168,51 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 		setupMinDimensions(0, 0);
 		setupMaxDimensions(16384, 16384);
 
-		if (lil_con->is_connected(_gpu, lil_con) && lil_con->get_connector_info) {
-			auto encoder = std::make_shared<Encoder>(this);
-			encoder->setupWeakPtr(encoder);
-			registerObject(encoder.get());
+		// Connectors are registered whether or not a display is connected, as probe() picks up
+		// displays connected later.
+		auto encoder = std::make_shared<Encoder>(this);
+		encoder->setupWeakPtr(encoder);
+		registerObject(encoder.get());
 
-			auto con = std::make_shared<Connector>(this, lil_con);
-			con->setupWeakPtr(con);
-			con->setupState(con);
-			registerObject(con.get());
+		auto con = std::make_shared<Connector>(this, lil_con);
+		con->setupWeakPtr(con);
+		con->setupState(con);
+		registerObject(con.get());
 
-			assignments.push_back(drm_core::Assignment::withInt(con, dpmsProperty(), 3));
-			assignments.push_back(drm_core::Assignment::withModeObj(con, crtcIdProperty(), nullptr));
+		assignments.push_back(drm_core::Assignment::withInt(con, dpmsProperty(), 3));
+		assignments.push_back(drm_core::Assignment::withModeObj(con, crtcIdProperty(), nullptr));
 
-			encoder->setCurrentCrtc(crtc.get());
-			encoder->setupPossibleCrtcs({crtc.get()});
-			encoder->setupPossibleClones({encoder.get()});
-			encoder->setupEncoderType(0);
+		encoder->setCurrentCrtc(crtc.get());
+		encoder->setupPossibleCrtcs({crtc.get()});
+		encoder->setupPossibleClones({encoder.get()});
+		encoder->setupEncoderType(0);
 
-			con->setupPossibleEncoders({encoder.get()});
-			con->setCurrentEncoder(encoder.get());
-			con->setCurrentStatus(1);
-			con->setupSubpixel(0);
+		con->setupPossibleEncoders({encoder.get()});
+		con->setCurrentEncoder(encoder.get());
+		con->setupSubpixel(0);
 
-			setupEncoder(encoder.get());
-			attachConnector(con.get());
-
-			encoders_.push_back(encoder);
-			connectors_.push_back(con);
-
-			switch (lil_con->type) {
-				case EDP:
-					con->setConnectorType(DRM_MODE_CONNECTOR_eDP);
-					break;
-				case DISPLAYPORT:
-					con->setConnectorType(DRM_MODE_CONNECTOR_DisplayPort);
-					break;
-				case HDMI:
-					con->setConnectorType(DRM_MODE_CONNECTOR_HDMIA);
-					break;
-				case LVDS:
-					con->setConnectorType(DRM_MODE_CONNECTOR_LVDS);
-					break;
-			}
-
-			std::vector<drm_mode_modeinfo> supported_modes;
-
-			LilConnectorInfo info = {};
-			info = lil_con->get_connector_info(_gpu, lil_con);
-
-			for (size_t j = 0; j < info.num_modes; j++) {
-				if (!info.modes[j].hactive || !info.modes[j].vactive || !info.modes[j].clock) {
-					continue;
-				}
-
-				if constexpr (logLilVerbose)
-					printf(
-					    "\tmode %dx%d clock %u\n",
-					    info.modes[j].hactive,
-					    info.modes[j].vactive,
-					    info.modes[j].clock
-					);
-
-				auto name = std::to_string(info.modes[j].hactive) + "x"
-				            + std::to_string(info.modes[j].vactive);
-
-				drm_mode_modeinfo drm_mode{
-				    .flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC,
-				    .type = DRM_MODE_TYPE_DRIVER,
-				};
-
-				strncpy(drm_mode.name, name.c_str(), sizeof(drm_mode.name));
-
-				if (!j)
-					drm_mode.type |= DRM_MODE_TYPE_PREFERRED;
-
-				convertDrmModeInfo(drm_mode, info.modes[j]);
-				supported_modes.push_back(drm_mode);
-			}
-
-			lil_free(info.modes);
-
-			con->setModeList(supported_modes);
+		switch (lil_con->type) {
+			case EDP:
+				con->setConnectorType(DRM_MODE_CONNECTOR_eDP);
+				break;
+			case DISPLAYPORT:
+				con->setConnectorType(DRM_MODE_CONNECTOR_DisplayPort);
+				break;
+			case HDMI:
+				con->setConnectorType(DRM_MODE_CONNECTOR_HDMIA);
+				break;
+			case LVDS:
+				con->setConnectorType(DRM_MODE_CONNECTOR_LVDS);
+				break;
 		}
+
+		con->refresh();
+
+		setupEncoder(encoder.get());
+		attachConnector(con.get());
+
+		encoders_.push_back(encoder);
+		connectors_.push_back(con);
 
 		lil_crtc->shutdown(_gpu, lil_crtc);
 	}
@@ -442,7 +431,46 @@ drm_core::Plane *GfxDevice::Crtc::primaryPlane() { return _primaryPlane; }
 
 GfxDevice::Connector::Connector(GfxDevice *device, LilConnector *lil)
 : drm_core::Connector{device, device->allocator.allocate()},
-  _lil{lil} {}
+  _lil{lil},
+  _device{device} {}
+
+void GfxDevice::Connector::refresh() {
+	auto gpu = _device->_gpu;
+	bool connected = _lil->is_connected(gpu, _lil);
+
+	std::vector<drm_mode_modeinfo> modes;
+	uint32_t width_mm = 0;
+	uint32_t height_mm = 0;
+	if (connected && _lil->get_connector_info) {
+		auto info = _lil->get_connector_info(gpu, _lil);
+		for (auto &mode : std::span{info.modes, info.num_modes}) {
+			if (!mode.hactive || !mode.vactive || !mode.clock)
+				continue;
+
+			if constexpr (logLilVerbose)
+				printf("\tmode %dx%d clock %u\n", mode.hactive, mode.vactive, mode.clock);
+
+			auto drm_mode = toDrmMode(mode);
+			// lil lists the preferred mode first.
+			if (modes.empty()) {
+				drm_mode.type |= DRM_MODE_TYPE_PREFERRED;
+				width_mm = mode.horizontalMm;
+				height_mm = mode.verticalMm;
+			}
+			modes.push_back(drm_mode);
+		}
+		lil_free(info.modes);
+	}
+
+	setModeList(std::move(modes));
+	setupPhysicalDimensions(width_mm, height_mm);
+	setCurrentStatus(connected ? connectorConnected : connectorDisconnected);
+}
+
+async::result<void> GfxDevice::Connector::probe() {
+	refresh();
+	co_return;
+}
 
 GfxDevice::Plane::Plane(GfxDevice *device, PlaneType type, LilPlane *lil)
 : drm_core::Plane{device, device->allocator.allocate(), type},

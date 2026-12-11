@@ -79,8 +79,13 @@ public:
 	struct Connector : drm_core::Connector {
 		Connector(GfxDevice *device, LilConnector *lil);
 
+		// Reads from lil whether a display is connected, its modes and its size.
+		void refresh();
+		async::result<void> probe() override;
+
 		LilConnector *_lil;
 	private:
+		GfxDevice *_device;
 		std::vector<drm_core::Encoder *> _encoders;
 	};
 
