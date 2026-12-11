@@ -175,7 +175,7 @@ async::detached serveDrmDevice(std::shared_ptr<drm_core::Device> device,
 // Formats
 // ---------------------------------------------
 
-uint32_t convertLegacyFormat(uint32_t bpp, uint32_t depth);
+std::optional<uint32_t> convertLegacyFormat(uint32_t bpp, uint32_t depth);
 
 #define DRM_FORMAT_MAX_PLANES 4
 

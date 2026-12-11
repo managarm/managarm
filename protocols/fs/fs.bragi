@@ -187,57 +187,6 @@ head(128):
 		tag(45) int32 pts_pixel_width;
 		tag(46) int32 pts_pixel_height;
 
-		// DRM ioctls.
-		tag(18) uint64 drm_capability;
-
-		tag(19) uint32 drm_connector_id;
-
-		tag(20) uint32 drm_encoder_id;
-
-		tag(47) uint32 drm_max_modes;
-
-		tag(21) uint32 drm_height;
-		tag(22) uint32 drm_width;
-		tag(23) uint32 drm_bpp;
-		tag(24) uint32 drm_flags;
-
-		tag(25) uint32 drm_pitch;
-		tag(26) uint32 drm_depth;
-
-		tag(27) uint32 drm_handle;
-
-		tag(28) uint32 drm_crtc_id;
-
-		tag(73) uint32 drm_plane_id;
-
-		tag(29) uint32[] drm_connector_ids;
-		tag(30) uint32 drm_x;
-		tag(31) uint32 drm_y;
-		tag(33) uint32 drm_fb_id;
-		tag(34) uint32 drm_mode_valid;
-
-		tag(70) uint32 drm_obj_id;
-		tag(71) uint32 drm_obj_type;
-		tag(72) uint32 drm_count_props;
-
-		tag(74) uint32 drm_property_id;
-		tag(76) uint64 drm_property_value;
-
-		tag(75) uint32 drm_blob_id;
-		tag(77) uint32 drm_blob_size;
-
-		tag(78) uint32[] drm_obj_ids;
-		tag(79) uint32[] drm_prop_counts;
-		tag(80) uint32[] drm_props;
-		tag(81) uint64[] drm_prop_values;
-
-		tag(35) uint32 drm_color;
-		tag(36) Rect[] drm_clips;
-
-		tag(37) uint64 drm_cookie;
-
-		tag(82) uint32 drm_prime_handle;
-
 		tag(40) int32 input_type;
 		tag(41) int32 input_clock;
 
@@ -330,76 +279,6 @@ head(128):
 		tag(73) int32 pts_height;
 		tag(74) int32 pts_pixel_width;
 		tag(75) int32 pts_pixel_height;
-
-		// DRM ioctls.
-		tag(21) uint64 drm_value;
-
-		tag(22) uint32[] drm_fb_ids;
-		tag(23) uint32[] drm_crtc_ids;
-		tag(24) uint32[] drm_connector_ids;
-		tag(25) uint32[] drm_encoder_ids;
-		tag(26) int32 drm_min_width;
-		tag(27) int32 drm_max_width;
-		tag(28) int32 drm_min_height;
-		tag(29) int32 drm_max_height;
-
-		tag(30) uint32[] drm_encoders;
-		tag(32) uint32 drm_encoder_id;
-		tag(33) uint32 drm_connector_type;
-		tag(34) uint32 drm_connector_type_id;
-		tag(35) uint32 drm_connection;
-		tag(36) uint32 drm_mm_width;
-		tag(37) uint32 drm_mm_height;
-		tag(38) uint32 drm_subpixel;
-
-		tag(39) uint32 drm_encoder_type;
-		tag(40) uint32 drm_crtc_id;
-		tag(41) uint32 drm_possible_crtcs;
-		tag(42) uint32 drm_possible_clones;
-
-		tag(43) uint32 drm_handle;
-		tag(44) uint32 drm_pitch;
-		tag(45) uint64 drm_size;
-
-		tag(46) uint32 drm_fb_id;
-
-		tag(47) uint64 drm_offset;
-
-		tag(48) uint32 drm_x;
-		tag(49) uint32 drm_y;
-		tag(50) uint32 drm_gamma_size;
-		tag(51) uint32 drm_mode_valid;
-
-		tag(53) uint32 drm_num_modes;
-
-		tag(54) uint32 drm_version_major;
-		tag(55) uint32 drm_version_minor;
-		tag(56) uint32 drm_version_patchlevel;
-		tag(57) string drm_driver_name;
-		tag(58) string drm_driver_date;
-		tag(59) string drm_driver_desc;
-
-		tag(81) uint32 drm_count_props;
-
-		tag(82) uint32[] drm_obj_property_ids;
-		tag(83) uint64[] drm_obj_property_values;
-
-		tag(84) uint8[] drm_property_blob;
-
-		tag(85) uint32[] drm_plane_res;
-
-		tag(86) string drm_property_name;
-		tag(88) uint64[] drm_property_vals;
-		tag(89) uint32 drm_property_flags;
-
-		tag(90) uint32 drm_format_types;
-
-		tag(91) uint64[] drm_enum_value;
-		tag(92) string[] drm_enum_name;
-
-		tag(93) uint32 drm_blob_id;
-		tag(95) uint32 drm_prime_fd;
-		tag(96) uint32 drm_prime_handle;
 
 		tag(65) int32 input_value;
 		tag(66) int32 input_min;
@@ -496,61 +375,6 @@ head(128):
 		tag(5) int32 pts_pixel_width;
 		tag(6) int32 pts_pixel_height;
 
-		// DRM ioctls.
-		tag(7) uint64 drm_capability;
-
-		tag(8) uint32 drm_connector_id;
-
-		tag(9) uint32 drm_encoder_id;
-
-		tag(10) uint32 drm_max_modes;
-
-		tag(11) uint32 drm_height;
-		tag(12) uint32 drm_width;
-		tag(13) uint32 drm_bpp;
-		tag(14) uint32 drm_flags;
-
-		tag(15) uint32 drm_pitch;
-		tag(16) uint32 drm_depth;
-		tag(43) uint32 drm_fourcc;
-		tag(45) uint32 drm_modifier;
-
-		tag(17) uint32 drm_handle;
-
-		tag(18) uint32 drm_crtc_id;
-
-		tag(19) uint32 drm_plane_id;
-
-		tag(20) uint32[] drm_connector_ids;
-		tag(21) uint32 drm_x;
-		tag(22) uint32 drm_y;
-		tag(23) uint32 drm_fb_id;
-		tag(24) uint32 drm_mode_valid;
-
-		tag(25) uint32 drm_obj_id;
-		tag(26) uint32 drm_obj_type;
-		tag(27) uint32 drm_count_props;
-
-		tag(28) uint32 drm_property_id;
-		tag(29) uint64 drm_property_value;
-
-		tag(30) uint32 drm_blob_id;
-		tag(31) uint32 drm_blob_size;
-
-		tag(32) uint32[] drm_obj_ids;
-		tag(33) uint32[] drm_prop_counts;
-		tag(34) uint32[] drm_props;
-		tag(35) uint64[] drm_prop_values;
-
-		tag(36) uint32 drm_color;
-		tag(37) Rect[] drm_clips;
-
-		tag(38) uint64 drm_cookie;
-
-		tag(39) uint32 drm_prime_handle;
-
-		tag(44) uint32 drm_format_types;
-
 		tag(40) int32 input_type;
 		tag(41) int32 input_clock;
 
@@ -582,76 +406,6 @@ head(128):
 		tag(5) int32 pts_pixel_width;
 		tag(6) int32 pts_pixel_height;
 
-		// DRM ioctls.
-		tag(7) uint64 drm_value;
-
-		tag(8) uint32[] drm_fb_ids;
-		tag(9) uint32[] drm_crtc_ids;
-		tag(10) uint32[] drm_connector_ids;
-		tag(11) uint32[] drm_encoder_ids;
-		tag(12) int32 drm_min_width;
-		tag(13) int32 drm_max_width;
-		tag(14) int32 drm_min_height;
-		tag(15) int32 drm_max_height;
-
-		tag(16) uint32[] drm_encoders;
-		tag(17) uint32 drm_encoder_id;
-		tag(18) uint32 drm_connector_type;
-		tag(19) uint32 drm_connector_type_id;
-		tag(20) uint32 drm_connection;
-		tag(21) uint32 drm_mm_width;
-		tag(22) uint32 drm_mm_height;
-		tag(23) uint32 drm_subpixel;
-
-		tag(24) uint32 drm_encoder_type;
-		tag(25) uint32 drm_crtc_id;
-		tag(26) uint32 drm_possible_crtcs;
-		tag(27) uint32 drm_possible_clones;
-
-		tag(28) uint32 drm_handle;
-		tag(29) uint32 drm_pitch;
-		tag(30) uint64 drm_size;
-
-		tag(31) uint32 drm_fb_id;
-
-		tag(32) uint64 drm_offset;
-
-		tag(33) uint32 drm_x;
-		tag(34) uint32 drm_y;
-		tag(35) uint32 drm_gamma_size;
-		tag(36) uint32 drm_mode_valid;
-
-		tag(37) uint32 drm_num_modes;
-
-		tag(38) uint32 drm_version_major;
-		tag(39) uint32 drm_version_minor;
-		tag(40) uint32 drm_version_patchlevel;
-		tag(41) string drm_driver_name;
-		tag(42) string drm_driver_date;
-		tag(43) string drm_driver_desc;
-
-		tag(44) uint32 drm_count_props;
-
-		tag(45) uint32[] drm_obj_property_ids;
-		tag(46) uint32[] drm_obj_property_values;
-
-		tag(47) uint32 drm_property_blob_size;
-
-		tag(48) uint32[] drm_plane_res;
-
-		tag(49) string drm_property_name;
-		tag(50) uint64[] drm_property_vals;
-		tag(51) uint32 drm_property_flags;
-
-		tag(52) uint32 drm_format_types;
-
-		tag(53) uint64[] drm_enum_value;
-		tag(54) string[] drm_enum_name;
-
-		tag(55) uint32 drm_blob_id;
-		tag(56) uint32 drm_prime_fd;
-		tag(57) uint32 drm_prime_handle;
-
 		tag(58) int32 input_value;
 		tag(59) int32 input_min;
 		tag(60) int32 input_max;
@@ -662,14 +416,6 @@ head(128):
 		tag(64) int64 pid;
 
 		tag(65) uint32 fionread_count;
-
-		tag(66) uint32 drm_height;
-		tag(67) uint32 drm_width;
-		tag(68) uint32 pixel_format;
-		tag(69) uint64 modifier;
-		tag(70) uint32[] drm_pitches;
-		tag(71) uint32[] drm_offsets;
-		tag(72) uint32[] drm_handles;
 
 		tag(73) uint64 size;
 
@@ -1206,4 +952,423 @@ head(128):
 message KvmRunRequest 90 {
 head(128):
 	uint64 cancellation_id;
+}
+
+// DRM ioctls.
+// Variable-length data is transferred in the tail.
+// Messages that have a tail are always sent with their tail, including on errors.
+
+message DrmIoctlVersionRequest 91 {
+head(128):
+}
+
+message DrmIoctlVersionReply 92 {
+head(128):
+	Errors error;
+	uint32 version_major;
+	uint32 version_minor;
+	uint32 version_patchlevel;
+tail:
+	string driver_name;
+	string driver_date;
+	string driver_desc;
+}
+
+message DrmIoctlGetCapRequest 93 {
+head(128):
+	uint64 capability;
+}
+
+message DrmIoctlGetCapReply 94 {
+head(128):
+	Errors error;
+	uint64 value;
+}
+
+message DrmIoctlSetClientCapRequest 95 {
+head(128):
+	uint64 capability;
+	uint64 value;
+}
+
+message DrmIoctlSetClientCapReply 96 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlGetResourcesRequest 97 {
+head(128):
+}
+
+message DrmIoctlGetResourcesReply 98 {
+head(128):
+	Errors error;
+	int32 min_width;
+	int32 max_width;
+	int32 min_height;
+	int32 max_height;
+tail:
+	uint32[] fb_ids;
+	uint32[] crtc_ids;
+	uint32[] connector_ids;
+	uint32[] encoder_ids;
+}
+
+// On success, the reply is followed by min(max_modes, num_modes) drm_mode_modeinfo structs.
+message DrmIoctlGetConnectorRequest 99 {
+head(128):
+	uint32 connector_id;
+	uint32 max_modes;
+}
+
+message DrmIoctlGetConnectorReply 100 {
+head(128):
+	Errors error;
+	uint32 encoder_id;
+	uint32 connector_type;
+	uint32 connector_type_id;
+	uint32 connection;
+	uint32 mm_width;
+	uint32 mm_height;
+	uint32 subpixel;
+	uint32 num_modes;
+tail:
+	uint32[] encoders;
+	uint32[] obj_property_ids;
+	uint64[] obj_property_values;
+}
+
+message DrmIoctlGetEncoderRequest 101 {
+head(128):
+	uint32 encoder_id;
+}
+
+message DrmIoctlGetEncoderReply 102 {
+head(128):
+	Errors error;
+	uint32 encoder_type;
+	uint32 crtc_id;
+	uint32 possible_crtcs;
+	uint32 possible_clones;
+}
+
+// On success, the reply is followed by min(format_types, number of formats) uint32 fourccs.
+message DrmIoctlGetPlaneRequest 103 {
+head(128):
+	uint32 plane_id;
+	uint32 format_types;
+}
+
+message DrmIoctlGetPlaneReply 104 {
+head(128):
+	Errors error;
+	uint32 crtc_id;
+	uint32 fb_id;
+	uint32 possible_crtcs;
+	uint32 gamma_size;
+	uint32 format_types;
+}
+
+message DrmIoctlGetPlaneResourcesRequest 105 {
+head(128):
+}
+
+message DrmIoctlGetPlaneResourcesReply 106 {
+head(128):
+	Errors error;
+tail:
+	uint32[] plane_res;
+}
+
+message DrmIoctlCreateDumbRequest 107 {
+head(128):
+	uint32 width;
+	uint32 height;
+	uint32 bpp;
+	uint32 flags;
+}
+
+message DrmIoctlCreateDumbReply 108 {
+head(128):
+	Errors error;
+	uint32 handle;
+	uint32 pitch;
+	uint64 size;
+}
+
+message DrmIoctlMapDumbRequest 109 {
+head(128):
+	uint32 handle;
+}
+
+message DrmIoctlMapDumbReply 110 {
+head(128):
+	Errors error;
+	uint64 offset;
+}
+
+message DrmIoctlDestroyDumbRequest 111 {
+head(128):
+	uint32 handle;
+}
+
+message DrmIoctlDestroyDumbReply 112 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlGetFb2Request 113 {
+head(128):
+	uint32 fb_id;
+}
+
+message DrmIoctlGetFb2Reply 114 {
+head(128):
+	Errors error;
+	uint32 width;
+	uint32 height;
+	uint32 pixel_format;
+	uint64 modifier;
+}
+
+// Used by both ADDFB and ADDFB2.
+// ADDFB sets bpp and depth and leaves fourcc as zero; ADDFB2 sets fourcc, flags and modifier.
+message DrmIoctlAddFbRequest 115 {
+head(128):
+	uint32 width;
+	uint32 height;
+	uint32 pitch;
+	uint32 handle;
+	uint32 bpp;
+	uint32 depth;
+	uint32 fourcc;
+	uint32 flags;
+	uint64 modifier;
+}
+
+message DrmIoctlAddFbReply 116 {
+head(128):
+	Errors error;
+	uint32 fb_id;
+}
+
+message DrmIoctlRmFbRequest 117 {
+head(128):
+	uint32 fb_id;
+}
+
+message DrmIoctlRmFbReply 118 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlDirtyFbRequest 119 {
+head(128):
+	uint32 fb_id;
+	uint32 flags;
+	uint32 color;
+tail:
+	Rect[] clips;
+}
+
+message DrmIoctlDirtyFbReply 120 {
+head(128):
+	Errors error;
+}
+
+// On success, the reply is followed by a drm_mode_modeinfo struct.
+message DrmIoctlGetCrtcRequest 121 {
+head(128):
+	uint32 crtc_id;
+}
+
+message DrmIoctlGetCrtcReply 122 {
+head(128):
+	Errors error;
+	uint32 fb_id;
+	uint32 x;
+	uint32 y;
+	uint32 gamma_size;
+	uint32 mode_valid;
+}
+
+// The request is followed by a drm_mode_modeinfo struct.
+message DrmIoctlSetCrtcRequest 123 {
+head(128):
+	uint32 crtc_id;
+	uint32 fb_id;
+	uint32 x;
+	uint32 y;
+	uint32 mode_valid;
+tail:
+	uint32[] connector_ids;
+}
+
+message DrmIoctlSetCrtcReply 124 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlPageFlipRequest 125 {
+head(128):
+	uint32 crtc_id;
+	uint32 fb_id;
+	uint32 flags;
+	uint64 cookie;
+}
+
+message DrmIoctlPageFlipReply 126 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlCursorRequest 127 {
+head(128):
+	uint32 crtc_id;
+	uint32 flags;
+	uint32 x;
+	uint32 y;
+	uint32 width;
+	uint32 height;
+	uint32 handle;
+}
+
+message DrmIoctlCursorReply 128 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlCursor2Request 129 {
+head(128):
+	uint32 crtc_id;
+	uint32 flags;
+	uint32 x;
+	uint32 y;
+	uint32 width;
+	uint32 height;
+	uint32 handle;
+}
+
+message DrmIoctlCursor2Reply 130 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlObjGetPropertiesRequest 131 {
+head(128):
+	uint32 obj_id;
+	uint32 obj_type;
+	uint32 count_props;
+}
+
+message DrmIoctlObjGetPropertiesReply 132 {
+head(128):
+	Errors error;
+tail:
+	uint32[] obj_property_ids;
+	uint64[] obj_property_values;
+}
+
+message DrmIoctlGetPropertyRequest 133 {
+head(128):
+	uint32 property_id;
+}
+
+message DrmIoctlGetPropertyReply 134 {
+head(128):
+	Errors error;
+	uint32 property_flags;
+tail:
+	string property_name;
+	uint64[] property_vals;
+	uint64[] enum_value;
+	string[] enum_name;
+}
+
+message DrmIoctlSetPropertyRequest 135 {
+head(128):
+	uint32 obj_id;
+	uint32 property_id;
+	uint64 property_value;
+}
+
+message DrmIoctlSetPropertyReply 136 {
+head(128):
+	Errors error;
+}
+
+// The reply is followed by min(blob_size, property_blob_size) bytes of blob data.
+message DrmIoctlGetPropBlobRequest 137 {
+head(128):
+	uint32 blob_id;
+	uint32 blob_size;
+}
+
+message DrmIoctlGetPropBlobReply 138 {
+head(128):
+	Errors error;
+	uint32 property_blob_size;
+}
+
+// The request is followed by blob_size bytes of blob data.
+message DrmIoctlCreatePropBlobRequest 139 {
+head(128):
+	uint32 blob_size;
+}
+
+message DrmIoctlCreatePropBlobReply 140 {
+head(128):
+	Errors error;
+	uint32 blob_id;
+}
+
+message DrmIoctlDestroyPropBlobRequest 141 {
+head(128):
+	uint32 blob_id;
+}
+
+message DrmIoctlDestroyPropBlobReply 142 {
+head(128):
+	Errors error;
+}
+
+message DrmIoctlAtomicRequest 143 {
+head(128):
+	uint32 flags;
+	uint64 cookie;
+tail:
+	uint32[] obj_ids;
+	uint32[] prop_counts;
+	uint32[] props;
+	uint64[] prop_values;
+}
+
+message DrmIoctlAtomicReply 144 {
+head(128):
+	Errors error;
+}
+
+// The request is accompanied by the credentials of the calling thread.
+message DrmIoctlPrimeHandleToFdRequest 145 {
+head(128):
+	uint32 prime_handle;
+	uint32 flags;
+}
+
+message DrmIoctlPrimeHandleToFdReply 146 {
+head(128):
+	Errors error;
+	uint32 prime_fd;
+}
+
+// The request is accompanied by the credentials of the lane that serves the PRIME fd.
+message DrmIoctlPrimeFdToHandleRequest 147 {
+head(128):
+	uint32 flags;
+}
+
+message DrmIoctlPrimeFdToHandleReply 148 {
+head(128):
+	Errors error;
+	uint32 prime_handle;
 }
