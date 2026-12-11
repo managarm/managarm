@@ -89,9 +89,10 @@ impl Bcm2835Mbox {
                 hel::MappingFlags::READ | hel::MappingFlags::WRITE,
             )
         }?;
-        let buf = hel::pointer_physical(
-            unsafe { buf_mapping.as_ptr() }.unwrap().as_ptr() as *const c_void
-        )?;
+        let buf_ptr = unsafe { buf_mapping.as_ptr() }.unwrap().as_ptr();
+        // pointer_physical() does not fault in the page.
+        unsafe { std::ptr::read_volatile(buf_ptr) };
+        let buf = hel::pointer_physical(buf_ptr as *const c_void)?;
 
         Ok(Bcm2835Mbox {
             space: unsafe { IoMemSpace::new(mapping.as_ptr().unwrap().as_ptr(), PAGE_SIZE) }
