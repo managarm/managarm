@@ -31,12 +31,16 @@ inline constexpr Condition passiveWq = Condition{1} << 1;
 inline constexpr Condition exceptionalWq = Condition{1} << 2;
 // Request kIntrRequested to be raised.
 inline constexpr Condition interrupt = Condition{1} << 3;
-// Request transition to kRunTerminated.
-inline constexpr Condition terminate = Condition{1} << 4;
+// Request kIntrKilled to be raised.
+// Never cleared, such that it keeps cancelling blocking operations of the doomed thread.
+inline constexpr Condition kill = Condition{1} << 4;
+// Request transition to kRunTerminated. Never cleared.
+inline constexpr Condition terminate = Condition{1} << 5;
 } // namespace condition
 
 // Conditions that cancel blocking operations.
-inline constexpr Condition cancelConditions = condition::interrupt | condition::terminate;
+inline constexpr Condition cancelConditions = condition::interrupt | condition::kill
+		| condition::terminate;
 
 enum Interrupt {
 	kIntrNull,
@@ -47,6 +51,8 @@ enum Interrupt {
 	kIntrPageFault,
 	kIntrGeneralFault,
 	kIntrIllegalInstruction,
+	// The thread was killed; it cannot be resumed.
+	kIntrKilled,
 	kIntrSuperCall = 0x80000000
 };
 
