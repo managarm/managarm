@@ -85,6 +85,17 @@ struct MountView : std::enable_shared_from_this<MountView> {
 		return flags() & MS_RDONLY;
 	}
 
+	std::expected<void, Error> setFlags(uint64_t flags) {
+		std::unique_lock lock{stateMutex_};
+		if (!isReadOnly() && (flags & MS_RDONLY)) {
+			if (writeCount_.load(std::memory_order_relaxed))
+				return std::unexpected{Error::busy};
+		}
+
+		flags_.store(flags, std::memory_order_relaxed);
+		return {};
+	}
+
 	std::expected<void, Error> addWrite() {
 		std::shared_lock lock{stateMutex_};
 		if (isReadOnly())
