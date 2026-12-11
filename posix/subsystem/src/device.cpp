@@ -142,7 +142,8 @@ private:
 			uint64_t sequence, int mask,
 			async::cancellation_token cancellation = {}) override {
 		auto resultOrError = co_await _file.pollWait(sequence, mask, cancellation);
-		assert(resultOrError);
+		if(!resultOrError)
+			co_return resultOrError.error() | toPosixError;
 		co_return resultOrError.value();
 	}
 
@@ -150,7 +151,8 @@ private:
 		auto pollOverIpc = [this] ()
 				-> async::result<frg::expected<Error, PollStatusResult>> {
 			auto resultOrError = co_await _file.pollStatus();
-			assert(resultOrError);
+			if(!resultOrError)
+				co_return resultOrError.error() | toPosixError;
 			co_return resultOrError.value();
 		};
 
