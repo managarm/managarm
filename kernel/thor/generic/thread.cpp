@@ -184,49 +184,7 @@ void Thread::genericInterruptCurrent(Interrupt interrupt, ImageAccessor image, I
 				frg::make_tuple(Error::success, interrupt));
 	}
 
-	bool done = false;
-	while(!done) {
-		auto outcome = asyncBlockCurrentInterruptible(
-			async::lambda([&] (async::cancellation_token ct) {
-				return thisThread->resumeEvent_.async_wait_if(
-					[&] () -> bool {
-						StatelessIrqLock irqLock;
-						auto lock = frg::guard(&thisThread->_mutex);
-
-						if (thisThread->intrState_ == IntrState::inInterrupt)
-							return true;
-						assert(thisThread->intrState_ == IntrState::resumeFromInterrupt);
-
-						thisThread->intrState_ = IntrState::none;
-						done = true;
-						return false;
-					},
-					ct
-				);
-			}),
-			thisThread->pagingWorkQueue().get(),
-			condition::interrupt
-		);
-		if (!outcome)
-			break;
-	}
-
-	if (!done) {
-		auto pending = thisThread->_pendingConditions.fetch_and(
-			~condition::terminate,
-			std::memory_order_relaxed
-		);
-		assert(pending & condition::terminate);
-		terminateCurrent_();
-		return;
-	}
-
-	StatelessIrqLock irqLock;
-	// Use runOnStack() to be able to scrub the stack if KASAN is used.
-	runOnStack([] (Continuation cont, smarter::borrowed_ptr<Thread> thisThread) {
-		scrubStackFrom(thisThread->_userContext.kernelStack.baseAddress(), cont);
-		restoreExecutor(&thisThread->intrImage_);
-	}, getCpuData()->detachedStack.base(), thisThread);
+	waitForResumeCurrent_();
 }
 
 void Thread::interruptCurrent(Interrupt interrupt, FaultImageAccessor image, InterruptInfo info) {
@@ -242,6 +200,10 @@ void Thread::interruptCurrent(Interrupt interrupt, IrqImageAccessor image, Inter
 }
 
 void Thread::launchCurrent_() {
+	waitForResumeCurrent_();
+}
+
+void Thread::waitForResumeCurrent_() {
 	auto thisThread = getCurrentThread();
 
 	bool done = false;

@@ -418,6 +418,7 @@ public:
 
 private:
 	static void launchCurrent_();
+	static void waitForResumeCurrent_();
 	static void terminateCurrent_();
 
 	template<typename ImageAccessor>
