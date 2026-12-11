@@ -2,6 +2,7 @@
 #include <bit>
 #include <print>
 #include <span>
+#include <unordered_set>
 
 #include <arch/dma_structs.hpp>
 #include <frg/bitops.hpp>
@@ -395,6 +396,18 @@ void GfxDevice::Configuration::commit(std::unique_ptr<drm_core::AtomicState> sta
 async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::AtomicState> state) {
 	auto gpu = _device->_gpu;
 
+	auto update_surface = [&](GfxDevice::Plane *plane, GfxDevice::FrameBuffer *fb) {
+		if (!fb || !fb->getBufferObject())
+			return;
+		LilPlane *lil_plane = plane->_lil;
+		if (!lil_plane->update_surface(
+		        gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
+		    ))
+			lil_panic("primary plane update failed");
+	};
+	// The planes whose surface the CRTCs below set up.
+	std::unordered_set<GfxDevice::Plane *> updated_planes;
+
 	// Disable every CRTC whose mode changes first, so that the CRTCs being enabled find the pipes
 	// and PLLs that the others give up.
 	for (auto [id, crtc_state] : state->crtc_states()) {
@@ -470,13 +483,16 @@ async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::At
 				);
 		}
 
-		if (fb && fb->getBufferObject()) {
-			if (!lil_plane->update_surface(
-			        gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
-			    )) {
-				lil_panic("primary plane update failed");
-			}
-		}
+		update_surface(plane, fb);
+		updated_planes.insert(plane);
+	}
+
+	// Page flips only change the state of a plane, not that of its CRTC.
+	for (auto [id, plane_state] : state->plane_states()) {
+		auto plane = std::static_pointer_cast<GfxDevice::Plane>(plane_state->plane);
+		if (updated_planes.contains(plane.get()))
+			continue;
+		update_surface(plane.get(), static_cast<GfxDevice::FrameBuffer *>(plane_state->fb.get()));
 	}
 
 	for (auto [_, plane_state] : state->plane_states()) {
