@@ -735,9 +735,13 @@ coroutine<frg::expected<Error>>
 VirtualSpace::synchronize(VirtualAddr address, size_t size) {
 	assert(currentIpl() == ipl::exceptionalWork);
 
-	auto misalign = address & (kPageSize - 1);
+	// The end of the range, rounded up to a page boundary, must fit into the address space.
+	VirtualAddr end;
+	if(!(frg::safe_int{address} + frg::safe_int{size}
+			+ frg::safe_int{VirtualAddr{kPageSize - 1}}).into(end))
+		co_return Error::illegalArgs;
 	auto alignedAddress = address & ~(kPageSize - 1);
-	auto alignedSize = (size + misalign + kPageSize - 1) & ~(kPageSize - 1);
+	auto alignedSize = (end & ~(kPageSize - 1)) - alignedAddress;
 
 	size_t overallProgress = 0;
 	while(overallProgress < alignedSize) {
