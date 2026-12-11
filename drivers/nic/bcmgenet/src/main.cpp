@@ -257,6 +257,8 @@ void BcmGenetNic::setupBufs_() {
 void BcmGenetNic::writeRxdesc_(size_t idx) {
 	auto spc = reg::desc::rxSubspace(space_, idx);
 	auto &buf = rxBufs_[idx];
+	// helPointerPhysical() does not fault in the page.
+	*static_cast<volatile char *>(buf.data());
 	auto ptr = helix::ptrToPhysical(buf.data());
 
 	spc.store(reg::desc::addrLo, ptr);
