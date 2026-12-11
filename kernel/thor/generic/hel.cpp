@@ -1193,13 +1193,7 @@ HelError doSubmitPopulateSpace(HelHandle handle, smarter::shared_ptr<IpcQueue> q
 	[](smarter::shared_ptr<DmaSpace, BindableHandle> space, uintptr_t addr, size_t len,
 			smarter::shared_ptr<IpcQueue> queue, uintptr_t context,
 			enable_detached_coroutine) -> void {
-		frg::expected<Error> outcome{};
-
-		for (size_t progress = 0; progress < len; progress += kPageSize) {
-			outcome = co_await onExceptionalWq(space->handleFault(addr + progress, 0, {}));
-			if (!outcome)
-				break;
-		}
+		auto outcome = co_await onExceptionalWq(space->populate(addr, len));
 
 		HelSimpleResult helResult{.error = kHelErrNone, .reserved = {}};
 		if (!outcome)

@@ -821,6 +821,9 @@ public:
 	synchronize(VirtualAddr address, size_t length);
 
 	coroutine<frg::expected<Error>>
+	populate(VirtualAddr address, size_t length);
+
+	coroutine<frg::expected<Error>>
 	unmap(VirtualAddr address, size_t length);
 
 	coroutine<frg::expected<Error>>

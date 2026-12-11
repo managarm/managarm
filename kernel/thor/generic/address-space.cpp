@@ -779,6 +779,16 @@ VirtualSpace::synchronize(VirtualAddr address, size_t size) {
 }
 
 coroutine<frg::expected<Error>>
+VirtualSpace::populate(VirtualAddr address, size_t length) {
+	assert(currentIpl() == ipl::exceptionalWork);
+
+	for (size_t progress = 0; progress < length; progress += kPageSize)
+		FRG_CO_TRY(co_await handleFault(address + progress, 0, {}));
+
+	co_return {};
+}
+
+coroutine<frg::expected<Error>>
 VirtualSpace::handleFault(VirtualAddr address, uint32_t faultFlags,
 		async::cancellation_token ct) {
 	assert(currentIpl() == ipl::exceptionalWork);
