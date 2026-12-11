@@ -353,37 +353,36 @@ async::detached serveDrmDevice(std::shared_ptr<drm_core::Device> device,
 // Functions
 // ----------------------------------------------------------------
 
-uint32_t drm_core::convertLegacyFormat(uint32_t bpp, uint32_t depth) {
+std::optional<uint32_t> drm_core::convertLegacyFormat(uint32_t bpp, uint32_t depth) {
 	switch(bpp) {
 		case 8:
-			assert(depth == 8);
-			return DRM_FORMAT_C8;
+			if(depth == 8)
+				return DRM_FORMAT_C8;
+			break;
 
 		case 16:
-			assert(depth == 15 || depth == 16);
-			if(depth == 15) {
+			if(depth == 15)
 				return DRM_FORMAT_XRGB1555;
-			}else {
+			if(depth == 16)
 				return DRM_FORMAT_RGB565;
-			}
+			break;
 
 		case 24:
-			assert(depth == 24);
-			return DRM_FORMAT_RGB888;
+			if(depth == 24)
+				return DRM_FORMAT_RGB888;
+			break;
 
 		case 32:
-			assert(depth == 24 || depth == 30 || depth == 32);
-			if(depth == 24) {
+			if(depth == 24)
 				return DRM_FORMAT_XRGB8888;
-			}else if(depth == 30) {
+			if(depth == 30)
 				return DRM_FORMAT_XRGB2101010;
-			}else {
+			if(depth == 32)
 				return DRM_FORMAT_ARGB8888;
-			}
-
-		default:
-			throw std::runtime_error("Bad BPP");
+			break;
 	}
+
+	return std::nullopt;
 }
 
 drm_mode_modeinfo drm_core::makeModeInfo(const char *name, uint32_t type,
