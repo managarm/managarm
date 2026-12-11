@@ -126,7 +126,7 @@ async::result<void> dma_space::establish_(dma_memory_region *reg) const {
 	state->deviceVa = deviceVa;
 
 	// Fault in the whole region asynchronously.
-	// With an IOMMU, this installs its PTEs. Without one, it keeps addressToPhysical() from faulting page by page.
+	// With an IOMMU, this installs its PTEs. Without one, addressToPhysical() requires it: it does not fault pages in.
 	auto populateResult = co_await helix_ng::populateSpace(space_, deviceVa, reg->size);
 	HEL_CHECK(populateResult.error());
 
