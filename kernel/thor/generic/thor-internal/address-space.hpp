@@ -824,8 +824,8 @@ public:
 	handleFault(VirtualAddr address, uint32_t flags, async::cancellation_token ct);
 
 	// Returns a snapshot. Unless the page is locked, it can be evicted or reclaimed afterwards.
-	coroutine<frg::expected<Error, PhysicalAddr>>
-	retrievePhysical(VirtualAddr address);
+	// Fails if the page is not present.
+	frg::expected<Error, PhysicalAddr> retrievePhysical(VirtualAddr address);
 
 	// Call before the space is shared. Spaces that never age are left out of the working set goal.
 	void startAging();

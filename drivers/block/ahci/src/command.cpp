@@ -89,8 +89,8 @@ async::result<void> Command::prepare(arch::dma_object_view<commandTable> table, 
 /* Returns the number of PRDT entries written.
  *
  * Note on buffer_: libblockfs guarantees us that buffer_ is locked into memory,
- * and calling helPointerPhysical ensures that the pages are allocated and present
- * in the page tables. Hence, we know the buffer remains in memory during the DMA.
+ * and ensure_mapped() populates its mapping in the DMA space.
+ * Hence, we know the buffer remains in memory during the DMA.
  */
 async::result<size_t> Command::writeScatterGather_(arch::dma_object_view<commandTable> table) {
 	if (!numBytes_)

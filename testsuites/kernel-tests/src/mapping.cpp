@@ -146,10 +146,45 @@ DEFINE_TEST(pointerPhysicalZeroMemory, ([] {
 	HEL_CHECK(helMapMemory(handle, kHelNullHandle, nullptr, 0, kHelPageSize,
 			kHelMapProtRead, &window));
 
-	// The shared zero page cannot be made mutable for DMA.
+	// The shared zero page is not mutable.
 	uintptr_t physical;
-	assert(helPointerPhysical(kHelNullHandle, window, &physical) == kHelErrBadPermissions);
+	assert(helPointerPhysical(kHelNullHandle, window, &physical) == kHelErrFault);
 
 	HEL_CHECK(helUnmapMemory(kHelNullHandle, window, kHelPageSize));
 	HEL_CHECK(helCloseDescriptor(kHelThisUniverse, handle));
+}))
+
+DEFINE_TEST(pointerPhysicalDoesNotPopulate, ([] {
+	HelHandle handle;
+	HEL_CHECK(helAllocateMemory(core::getProcessHierarchy(), kHelPageSize, kHelAllocOnDemand,
+			nullptr, &handle));
+	void *window;
+	HEL_CHECK(helMapMemory(handle, kHelNullHandle, nullptr, 0, kHelPageSize,
+			kHelMapProtRead | kHelMapProtWrite, &window));
+
+	uintptr_t physical;
+	assert(helPointerPhysical(kHelNullHandle, window, &physical) == kHelErrFault);
+
+	*static_cast<volatile char *>(window) = 1;
+	HEL_CHECK(helPointerPhysical(kHelNullHandle, window, &physical));
+
+	HEL_CHECK(helUnmapMemory(kHelNullHandle, window, kHelPageSize));
+	HEL_CHECK(helCloseDescriptor(kHelThisUniverse, handle));
+}))
+
+DEFINE_TEST(pointerPhysicalUnservedManagedMemory, ([] {
+	HelHandle backing, frontal;
+	HEL_CHECK(helCreateManagedMemory(core::getProcessHierarchy(), kHelPageSize, 0,
+			&backing, &frontal));
+	void *window;
+	HEL_CHECK(helMapMemory(frontal, kHelNullHandle, nullptr, 0, kHelPageSize,
+			kHelMapProtRead | kHelMapProtWrite, &window));
+
+	// Nobody serves the backing side, so waiting for the page would never finish.
+	uintptr_t physical;
+	assert(helPointerPhysical(kHelNullHandle, window, &physical) == kHelErrFault);
+
+	HEL_CHECK(helUnmapMemory(kHelNullHandle, window, kHelPageSize));
+	HEL_CHECK(helCloseDescriptor(kHelThisUniverse, frontal));
+	HEL_CHECK(helCloseDescriptor(kHelThisUniverse, backing));
 }))

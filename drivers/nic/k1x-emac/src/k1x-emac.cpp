@@ -734,6 +734,8 @@ void K1xEmacNic::cleanRxDescriptors(size_t index) {
 		memset(&rxDesc, 0, sizeof(rxDesc));
 
 		auto buffer = _rxBuffer.subview(i * dmaBufferSize, bufferSize);
+		// helPointerPhysical() does not fault in the page.
+		*static_cast<volatile char *>(buffer.data());
 		auto physical = helix::ptrToPhysical(buffer.data());
 		assert(!(physical & ~UINT64_C(0xFFFFFFFF)));
 

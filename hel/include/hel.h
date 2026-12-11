@@ -1854,6 +1854,18 @@ HEL_C_LINKAGE HelError helMapMemory(HelHandle memoryHandle, HelHandle spaceHandl
 //!    	Must be aligned to the system's page size.
 HEL_C_LINKAGE HelError helUnmapMemory(HelHandle spaceHandle, void *pointer, size_t size);
 
+//! Translates a pointer to the physical address of the page that is mapped there.
+//!
+//! The page is not faulted in: the call fails with ::kHelErrFault unless the page is
+//! present and mutable. The result is a snapshot that is only stable while
+//! the page is locked or cannot be evicted (e.g., memory from helAllocateMemory()).
+//! @param[in] spaceHandle
+//!     Handle to an address space or a DMA space,
+//!     or @p kHelNullHandle for the address space of the calling thread.
+//! @param[in] pointer
+//!     Pointer into a mapping of the space.
+//! @param[out] physical
+//!     Physical address that backs @p pointer.
 HEL_C_LINKAGE HelError helPointerPhysical(HelHandle spaceHandle, const void *pointer, uintptr_t *physical);
 
 HEL_C_LINKAGE HelError helMemoryInfo(HelHandle handle,
