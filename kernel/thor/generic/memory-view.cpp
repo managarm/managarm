@@ -4053,44 +4053,13 @@ IndirectMemory::~IndirectMemory() {
 	// For now we do nothing when deallocating hardware memory.
 }
 
-Error IndirectMemory::lockRange(uintptr_t offset, size_t size) {
-	auto slot = offset >> 32;
-	auto inSlotOffset = offset & ((uintptr_t(1) << 32) - 1);
-
-	smarter::shared_ptr<IndirectionSlot> indirection;
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&mutex_);
-
-		if(slot >= indirections_.size())
-			return Error::fault;
-		if(!indirections_[slot])
-			return Error::fault;
-		if(inSlotOffset + size > indirections_[slot]->size)
-			return Error::fault;
-		indirection = indirections_[slot];
-	}
-
-	return indirection->memory->lockRange(indirection->offset + inSlotOffset, size);
+// Locking is not supported: accessRange() covers its use cases without pinning the indirection.
+Error IndirectMemory::lockRange(uintptr_t, size_t) {
+	return Error::illegalObject;
 }
 
-void IndirectMemory::unlockRange(uintptr_t offset, size_t size) {
-	auto slot = offset >> 32;
-	auto inSlotOffset = offset & ((uintptr_t(1) << 32) - 1);
-
-	smarter::shared_ptr<IndirectionSlot> indirection;
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&mutex_);
-
-		// Otherwise, lockRange() would have faulted.
-		assert(slot < indirections_.size());
-		assert(indirections_[slot]);
-		assert(inSlotOffset + size <= indirections_[slot]->size);
-		indirection = indirections_[slot];
-	}
-
-	indirection->memory->unlockRange(indirection->offset + inSlotOffset, size);
+void IndirectMemory::unlockRange(uintptr_t, size_t) {
+	panicLogger() << "thor: IndirectMemory::unlockRange() without lockRange()" << frg::endlog;
 }
 
 PhysicalRange IndirectMemory::peekRange(uintptr_t offset, FetchFlags flags) {
