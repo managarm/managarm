@@ -701,13 +701,13 @@ public:
 	// Only for the thread's own serve tree, which is the only writer of the descriptor, and for the
 	// caller of fork() and clone() until it calls startServe() (the new thread has no serve tree
 	// before that).
-	// Other callers use interruptThread(), setAffinity() and getAffinity().
+	// Other callers use killThread(), setAffinity() and getAffinity().
 	helix::BorrowedDescriptor threadDescriptor() {
 		return _threadDescriptor;
 	}
 
 	// These do nothing and return kHelErrThreadTerminated once the thread terminated.
-	void interruptThread();
+	void killThread();
 	HelError setAffinity(uint8_t *mask, size_t size);
 	HelError getAffinity(uint8_t *mask, size_t size, size_t *actualSize);
 
@@ -840,7 +840,7 @@ public:
 		return {credentials_};
 	}
 
-	// Forces terminate() to be called on next kHelObserveInterrupt.
+	// Forces terminate() to be called on next kHelObserveInterrupt (kHelObserveKill always does).
 	std::atomic<bool> forceTermination = false;
 	// Wakes the blocking supercalls, which hold up the observation loop, once termination is forced.
 	async::cancellation_event terminationRequested;

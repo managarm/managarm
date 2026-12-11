@@ -1586,10 +1586,10 @@ std::shared_ptr<ProcessGroup> Process::pgPointer() {
 	return threadGroup()->pgPointer();
 }
 
-void Process::interruptThread() {
+void Process::killThread() {
 	std::lock_guard lock{taskMutex_};
 	if(_threadDescriptor)
-		HEL_CHECK(helInterruptThread(_threadDescriptor.getHandle()));
+		HEL_CHECK(helKillThread(_threadDescriptor.getHandle()));
 }
 
 HelError Process::setAffinity(uint8_t *mask, size_t size) {
@@ -1908,7 +1908,7 @@ Process::fork(std::shared_ptr<Process> original) {
 
 	process->_currentGeneration = std::make_shared<Generation>();
 
-	// The thread exists before it is published, such that terminateGroup() can interrupt it.
+	// The thread exists before it is published, such that terminateGroup() can kill it.
 	if(!publishChild_(original.get(), process, threadGroup, false))
 		co_return std::unexpected{Error::interrupted};
 
@@ -2063,7 +2063,7 @@ Process::clone(std::shared_ptr<Process> original, void *ip, void *sp, posix::sup
 
 	process->_currentGeneration = std::make_shared<Generation>();
 
-	// The thread exists before it is published, such that terminateGroup() can interrupt it.
+	// The thread exists before it is published, such that terminateGroup() can kill it.
 	if(!publishChild_(original.get(), process, newGroup, args->flags & CLONE_PARENT)) {
 		// terminate() never runs for this thread but others may keep using the address space.
 		closeClientDescriptor(process->_vmContext->getUniverse(), process->_clientPosixLane);
@@ -2636,7 +2636,7 @@ async::result<void> ThreadGroup::terminateGroup(TerminationState state) {
 		for (auto &process : remaining) {
 			if (process->forceTermination.exchange(true))
 				continue;
-			process->interruptThread();
+			process->killThread();
 			// No lock is held here, hence the cancellation callbacks may run inline.
 			process->terminationRequested.cancel();
 		}

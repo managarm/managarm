@@ -753,6 +753,9 @@ async::result<void> observeThread(std::shared_ptr<Process> self,
 
 			HEL_CHECK(helStoreRegisters(thread.getHandle(), kHelRegsGeneral, &gprs));
 			HEL_CHECK(helResume(thread.getHandle()));
+		}else if(observe.observation() == kHelObserveKill) {
+			co_await self->terminate();
+			break;
 		}else if(observe.observation() == kHelObserveInterrupt) {
 			// std::println("Process {} ({}) was interrupted forceTermination={}", self->name(), self->pid(), self->forceTermination);
 			if (self->forceTermination) {
