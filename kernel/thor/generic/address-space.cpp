@@ -906,8 +906,7 @@ VirtualSpace::handleFault(VirtualAddr address, uint32_t faultFlags,
 	}
 }
 
-coroutine<frg::expected<Error, PhysicalAddr>>
-VirtualSpace::retrievePhysical(VirtualAddr address) {
+frg::expected<Error, PhysicalAddr> VirtualSpace::retrievePhysical(VirtualAddr address) {
 	// We do not take _consistencyMutex here since we are only interested in a snapshot.
 
 	smarter::shared_ptr<Mapping> mapping;
@@ -918,29 +917,19 @@ VirtualSpace::retrievePhysical(VirtualAddr address) {
 		mapping = _findMapping(address);
 	}
 	if(!mapping)
-		co_return Error::fault;
+		return Error::fault;
 
 	// TODO: Aligning should not be necessary here.
 	auto offset = (address - mapping->address) & ~(kPageSize - 1);
 
-	while(true) {
-		FetchFlags fetchFlags = fetchRequireMutable;
-		if(mapping->flags.load(std::memory_order_relaxed) & MappingFlags::dontRequireBacking)
-			fetchFlags |= fetchDisallowBacking;
-
-		// helPointerPhysical() blocks the calling thread.
-		FRG_CO_TRY(co_await mapping->view->touchRange(
-				mapping->viewOffset + offset, kPageSize, fetchFlags | fetchSynchronous, {}));
-
-		LocalRcuEngine::Guard exposeGuard{mapping->exposeRcu};
-		auto physicalRange = mapping->view->peekRange(mapping->viewOffset + offset, fetchFlags);
-		if(physicalRange.physical == PhysicalAddr(-1)) {
-			warningLogger() << "thor: Page still not available after touchRange()" << frg::endlog;
-			continue;
-		}
-
-		co_return physicalRange.physical;
-	}
+	// Pages are not fetched: waiting for them could block forever (e.g., on unserved managed
+	// memory), and the result is only meaningful for pages that stay resident anyway.
+	LocalRcuEngine::Guard exposeGuard{mapping->exposeRcu};
+	auto physicalRange = mapping->view->peekRange(mapping->viewOffset + offset,
+			fetchRequireMutable);
+	if(physicalRange.physical == PhysicalAddr(-1))
+		return Error::fault;
+	return physicalRange.physical;
 }
 
 // Callers must hold _snapshotMutex, or _consistencyMutex (shared or exclusive).

@@ -2156,15 +2156,9 @@ HelError helPointerPhysical(HelHandle spaceHandle, const void *pointer, uintptr_
 
 	frg::expected<Error, PhysicalAddr> physicalOrError;
 	if (space) {
-		physicalOrError = Thread::asyncBlockCurrent(
-			space->retrievePhysical(pageAddress),
-			thisThread->pagingWorkQueue().get()
-		);
+		physicalOrError = space->retrievePhysical(pageAddress);
 	} else {
-		physicalOrError = Thread::asyncBlockCurrent(
-			dmaSpace->retrievePhysical(pageAddress),
-			thisThread->pagingWorkQueue().get()
-		);
+		physicalOrError = dmaSpace->retrievePhysical(pageAddress);
 	}
 	if(!physicalOrError)
 		return translateError(physicalOrError.error());
