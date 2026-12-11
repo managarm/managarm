@@ -366,19 +366,21 @@ void Thread::migrateCurrentToAssignedCpu(ImageAccessor image) {
 				<< " is moved to CPU " << assignedCpu->cpuIndex << frg::endlog;
 
 	this_thread->_setRunState(kRunDeferred);
-	saveExecutor(&this_thread->_executor, image);
 	localScheduler.get().update();
 	Scheduler::suspendCurrent(image.iplState()->current < ipl::noMigration);
 	this_thread->_uninvoke();
 	Scheduler::resume(this_thread.get(), &localScheduler.get(assignedCpu));
 	localScheduler.get().forceReschedule(false);
 
-	runOnStack([] (Continuation cont, ImageAccessor image,
-			frg::unique_lock<Mutex> lock) {
-		scrubStack(image, cont);
-		lock.unlock();
-		localScheduler.get().commitReschedule();
-	}, getCpuData()->detachedStack.base(), image, std::move(lock));
+	// Save the kernel state rather than the image: the thread then continues to handle its conditions
+	// on the assigned CPU instead of returning to user mode while conditions can be pending.
+	forkExecutor([&] {
+		runOnStack([] (Continuation cont, Executor *executor, frg::unique_lock<Mutex> lock) {
+			scrubStack(executor, cont);
+			lock.unlock();
+			localScheduler.get().commitReschedule();
+		}, getCpuData()->detachedStack.base(), &this_thread->_executor, std::move(lock));
+	}, &this_thread->_executor);
 }
 
 template<typename ImageAccessor>
