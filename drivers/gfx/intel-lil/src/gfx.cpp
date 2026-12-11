@@ -393,13 +393,24 @@ void GfxDevice::Configuration::commit(std::unique_ptr<drm_core::AtomicState> sta
 }
 
 async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::AtomicState> state) {
+	auto gpu = _device->_gpu;
+
+	// Disable every CRTC whose mode changes first, so that the CRTCs being enabled find the pipes
+	// and PLLs that the others give up.
 	for (auto [id, crtc_state] : state->crtc_states()) {
 		auto crtc = std::static_pointer_cast<GfxDevice::Crtc>(crtc_state->crtc().lock());
-		auto plane = static_cast<GfxDevice::Plane *>(crtc->primaryPlane());
+		if (!crtc || !(crtc_state->modeChanged || crtc_state->activeChanged))
+			continue;
 
+		crtc->_lil->shutdown(gpu, crtc->_lil);
+	}
+
+	for (auto [id, crtc_state] : state->crtc_states()) {
+		auto crtc = std::static_pointer_cast<GfxDevice::Crtc>(crtc_state->crtc().lock());
 		if (!crtc)
 			continue;
 
+		auto plane = static_cast<GfxDevice::Plane *>(crtc->primaryPlane());
 		LilCrtc *lil_crtc = crtc->_lil;
 		LilConnector *con = lil_crtc->connector;
 		LilPlane *lil_plane = plane->_lil;
@@ -409,67 +420,59 @@ async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::At
 		auto drm_mode = new_mode
 		                    ? reinterpret_cast<const struct drm_mode_modeinfo *>(new_mode->data())
 		                    : nullptr;
-		// TODO: fail validation if this happens
+		// capture() rejects an active CRTC without a mode, and the other way around.
 		assert(bool(drm_mode) == crtc_state->active);
 
-		if (crtc_state->modeChanged || crtc_state->activeChanged) {
-			struct Mode {
-				size_t width, height, pitch;
-				uint8_t bpp;
-			};
-
-			LilConnectorInfo info = {};
-			int selected_mode = -1;
-
-			if (!con->is_connected || !con->is_connected(_device->_gpu, con)) {
-				if constexpr (logLilVerbose)
-					printf("gfx/intel-lil: Connector ID %u is disconnected!\n", con->id);
+		if ((crtc_state->modeChanged || crtc_state->activeChanged) && crtc_state->active) {
+			if (!con->is_connected(gpu, con) || !con->get_connector_info) {
+				std::println("gfx/intel-lil: Connector ID {} was disconnected", con->id);
 				continue;
 			}
 
-			if (!con->get_connector_info) {
-				if constexpr (logLilVerbose)
-					printf("gfx/intel-lil: Connector ID %u can't read connector info!\n", con->id);
+			// lil's mode carries more than the timings in the DRM mode, such as sync polarities.
+			auto info = con->get_connector_info(gpu, con);
+			auto modes = std::span{info.modes, info.num_modes};
+			auto mode =
+			    std::ranges::find_if(modes, [&](const LilModeInfo &m) { return m == *drm_mode; });
+			if (mode == modes.end()) {
+				std::println(
+				    "gfx/intel-lil: Connector ID {} no longer supports {}x{} at {} kHz",
+				    con->id,
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    drm_mode->clock
+				);
+				lil_free(info.modes);
 				continue;
 			}
+			lil_crtc->current_mode = *mode;
+			lil_free(info.modes);
 
-			if (drm_mode) {
-				info = con->get_connector_info(_device->_gpu, con);
-
-				for (size_t j = 0; j < 4; j++) {
-					if (*drm_mode == info.modes[j]) {
-						selected_mode = j;
-						break;
-					}
-				}
-			}
-
-			if (selected_mode != -1 && crtc_state->active) {
-				con->crtc->current_mode = info.modes[selected_mode];
-				lil_crtc->shutdown(_device->_gpu, lil_crtc);
-
-				lil_plane->enabled = true;
+			lil_plane->enabled = true;
+			if (fb)
 				lil_plane->pixel_format = fb->format();
 
-				lil_crtc->commit_modeset(_device->_gpu, lil_crtc);
-
-				if constexpr (logLilVerbose)
-					printf(
-					    "gfx/intel-lil: mode %ux%u has been set on CRTC %u\n",
-					    info.modes[selected_mode].hactive,
-					    info.modes[selected_mode].vactive,
-					    crtc->id()
-					);
-			} else if (!crtc_state->active) {
-				lil_crtc->shutdown(_device->_gpu, lil_crtc);
-			} else {
-				lil_panic("no appropriate mode found");
+			auto err = lil_crtc->commit_modeset(gpu, lil_crtc);
+			if (err != LIL_SUCCESS) {
+				std::println(
+				    "gfx/intel-lil: modeset on CRTC {} failed: {}", crtc->id(), lilErrorName(err)
+				);
+				lil_plane->enabled = false;
+				continue;
 			}
+
+			if constexpr (logLilVerbose)
+				printf(
+				    "gfx/intel-lil: mode %ux%u has been set on CRTC %u\n",
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    crtc->id()
+				);
 		}
 
 		if (fb && fb->getBufferObject()) {
 			if (!lil_plane->update_surface(
-			        _device->_gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
+			        gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
 			    )) {
 				lil_panic("primary plane update failed");
 			}
