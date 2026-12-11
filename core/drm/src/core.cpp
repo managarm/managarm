@@ -380,6 +380,9 @@ std::optional<uint32_t> drm_core::convertLegacyFormat(uint32_t bpp, uint32_t dep
 			if(depth == 32)
 				return DRM_FORMAT_ARGB8888;
 			break;
+
+		default:
+			break;
 	}
 
 	return std::nullopt;
