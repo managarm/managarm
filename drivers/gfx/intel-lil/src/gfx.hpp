@@ -125,6 +125,9 @@ public:
 	};
 
 private:
+	// The connector that the CRTC drives.
+	Connector *connectorOf(LilCrtc *crtc);
+
 	std::vector<std::shared_ptr<Plane>> planes_;
 	std::vector<std::shared_ptr<Crtc>> crtcs_;
 	std::vector<std::shared_ptr<Connector>> connectors_;

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bit>
 #include <print>
 #include <span>
@@ -49,9 +50,32 @@ drm_mode_modeinfo toDrmMode(const LilModeInfo &lil) {
 	return r;
 }
 
+// Whether two modes have the same timings; flags, type and name don't matter.
+bool sameTimings(const drm_mode_modeinfo &a, const drm_mode_modeinfo &b) {
+	return a.clock == b.clock && a.hdisplay == b.hdisplay && a.hsync_start == b.hsync_start
+	       && a.hsync_end == b.hsync_end && a.htotal == b.htotal && a.vdisplay == b.vdisplay
+	       && a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal;
+}
+
+const char *lilErrorName(LilError err) {
+	switch (err) {
+		case LIL_SUCCESS:
+			return "success";
+		case LIL_TIMEOUT:
+			return "timeout";
+		case LIL_INVALID_PLL:
+			return "no PLL configuration";
+		case LIL_NO_RESOURCES:
+			return "out of display resources";
+		case LIL_UNSUPPORTED:
+			return "unsupported";
+	}
+	return "unknown error";
+}
+
 } // namespace
 
-void convertLilModeInfo(LilModeInfo &r, drm_mode_modeinfo &drm) {
+void convertLilModeInfo(LilModeInfo &r, const drm_mode_modeinfo &drm) {
 	r.clock = drm.clock;
 	r.hactive = drm.hdisplay;
 	r.hsyncStart = drm.hsync_start;
@@ -305,9 +329,58 @@ bool GfxDevice::Configuration::capture(
 		std::cout << "gfx/intel-lil: Configuration capture" << std::endl;
 
 	for (auto &assign : assignment) {
-		auto validated = assign.property->validate(assign);
-		assert(validated);
+		if (!assign.property->validate(assign))
+			return false;
 		assign.property->writeToState(assign, state);
+	}
+
+	// Every CRTC that is active after this commit, with its mode. CRTCs that the commit does not
+	// touch keep their current state.
+	std::vector<LilCrtc *> lil_crtcs;
+	std::vector<LilModeInfo> lil_modes;
+	for (auto &crtc : _device->crtcs_) {
+		auto it = state->crtc_states().find(crtc->id());
+		bool touched = it != state->crtc_states().end();
+		auto crtc_state = touched ? it->second : crtc->drmState();
+
+		if (bool(crtc_state->mode) != crtc_state->active)
+			return false;
+		if (!crtc_state->active)
+			continue;
+
+		auto drm_mode = reinterpret_cast<const drm_mode_modeinfo *>(crtc_state->mode->data());
+
+		// Only modes that the connector reported can be set.
+		if (touched && (crtc_state->modeChanged || crtc_state->activeChanged)) {
+			auto con = _device->connectorOf(crtc->_lil);
+			if (!con || std::ranges::none_of(con->modeList(), [&](const drm_mode_modeinfo &mode) {
+				    return sameTimings(mode, *drm_mode);
+			    })) {
+				std::println(
+				    "gfx/intel-lil: rejecting mode {}x{} at {} kHz, which the connector does not "
+				    "support",
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    drm_mode->clock
+				);
+				return false;
+			}
+		}
+
+		LilModeInfo lil_mode{};
+		convertLilModeInfo(lil_mode, *drm_mode);
+		lil_crtcs.push_back(crtc->_lil);
+		lil_modes.push_back(lil_mode);
+	}
+
+	// lil knows whether the hardware can drive all of the modes at once.
+	auto gpu = _device->_gpu;
+	if (gpu->check_modeset) {
+		auto err = gpu->check_modeset(gpu, lil_crtcs.size(), lil_crtcs.data(), lil_modes.data());
+		if (err != LIL_SUCCESS) {
+			std::println("gfx/intel-lil: rejecting modeset: {}", lilErrorName(err));
+			return false;
+		}
 	}
 
 	return true;
@@ -470,6 +543,14 @@ void GfxDevice::Connector::refresh() {
 async::result<void> GfxDevice::Connector::probe() {
 	refresh();
 	co_return;
+}
+
+GfxDevice::Connector *GfxDevice::connectorOf(LilCrtc *crtc) {
+	for (auto &con : connectors_) {
+		if (con->_lil == crtc->connector)
+			return con.get();
+	}
+	return nullptr;
 }
 
 GfxDevice::Plane::Plane(GfxDevice *device, PlaneType type, LilPlane *lil)
