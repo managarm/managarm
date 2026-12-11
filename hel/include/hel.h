@@ -606,6 +606,8 @@ enum HelObservation {
 	kHelObserveGeneralFault = 5,
 	kHelObserveIllegalInstruction = 6,
 	kHelObserveDivByZero = 7,
+	//! The thread was killed by ::helKillThread. It cannot be resumed.
+	kHelObserveKill = 8,
 	kHelObserveSuperCall = 0x80000000
 };
 
@@ -1928,7 +1930,14 @@ HEL_C_LINKAGE HelError helSetPriority(HelHandle handle, int priority);
 //! Yields the current thread.
 HEL_C_LINKAGE HelError helYield();
 
-//! Kill (i.e., terminate) a thread.
+//! Kill a thread.
+//!
+//! Cancels blocking operations of the thread (including faults during system calls, which then fail)
+//! and suspends it with ::kHelObserveKill, from which it cannot be resumed.
+//! If the thread is suspended already, the kill takes effect once it is resumed.
+//!
+//! The thread can still be interacted with (but not run userspace code) while it is in kHelObserveKill.
+//! It eventually terminates once all handles to it are closed.
 //! @param[in] handle
 //!     Handle to the thread.
 HEL_C_LINKAGE HelError helKillThread(HelHandle handle);

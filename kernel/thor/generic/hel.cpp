@@ -2761,6 +2761,8 @@ HelError doSubmitObserve(HelHandle handle, smarter::shared_ptr<IpcQueue> queue,
 			helResult.observation = kHelObserveGeneralFault;
 		}else if(interrupt == kIntrIllegalInstruction) {
 			helResult.observation = kHelObserveIllegalInstruction;
+		}else if(interrupt == kIntrKilled) {
+			helResult.observation = kHelObserveKill;
 		}else if(interrupt >= kIntrSuperCall) {
 			helResult.observation = kHelObserveSuperCall + (interrupt - kIntrSuperCall);
 		}else{

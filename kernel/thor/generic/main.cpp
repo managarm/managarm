@@ -460,20 +460,19 @@ void handlePageFault(FaultImageAccessor image, uintptr_t address, Word errorCode
 		flags |= AddressSpace::kFaultExecute;
 
 	auto wq = this_thread->pagingWorkQueue();
-	// Interrupts and termination cancel waits for memory, such that threads that cannot make
+	// Interrupts, kills and termination cancel waits for memory, such that threads that cannot make
 	// progress can still be killed. The fault is taken again if the thread resumes.
-	// Faults in the kernel are not cancelled since their system calls cannot be restarted.
+	// System calls cannot be restarted, hence faults in the kernel are only cancelled by kills and
+	// termination (after which the thread never returns to user mode); the user access then fails.
 	auto handledError = Thread::asyncBlockCurrentInterruptible(
 		[&] (async::cancellation_token ct) {
 			return address_space->handleFault(address, flags, ct);
 		},
 		wq.get(),
-		image.inUserMode() ? Condition{0} : cancelConditions
+		image.inUserMode() ? Condition{0} : condition::interrupt
 	);
-	if(!handledError && handledError.error() == Error::cancelled) {
-		assert(image.inUserMode());
+	if(!handledError && handledError.error() == Error::cancelled && image.inUserMode())
 		return;
-	}
 	// if the page fault was handled, return.
 	if(handledError)
 		return;

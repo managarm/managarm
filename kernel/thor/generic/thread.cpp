@@ -184,49 +184,7 @@ void Thread::genericInterruptCurrent(Interrupt interrupt, ImageAccessor image, I
 				frg::make_tuple(Error::success, interrupt));
 	}
 
-	bool done = false;
-	while(!done) {
-		auto outcome = asyncBlockCurrentInterruptible(
-			async::lambda([&] (async::cancellation_token ct) {
-				return thisThread->resumeEvent_.async_wait_if(
-					[&] () -> bool {
-						StatelessIrqLock irqLock;
-						auto lock = frg::guard(&thisThread->_mutex);
-
-						if (thisThread->intrState_ == IntrState::inInterrupt)
-							return true;
-						assert(thisThread->intrState_ == IntrState::resumeFromInterrupt);
-
-						thisThread->intrState_ = IntrState::none;
-						done = true;
-						return false;
-					},
-					ct
-				);
-			}),
-			thisThread->pagingWorkQueue().get(),
-			condition::interrupt
-		);
-		if (!outcome)
-			break;
-	}
-
-	if (!done) {
-		auto pending = thisThread->_pendingConditions.fetch_and(
-			~condition::terminate,
-			std::memory_order_relaxed
-		);
-		assert(pending & condition::terminate);
-		terminateCurrent_();
-		return;
-	}
-
-	StatelessIrqLock irqLock;
-	// Use runOnStack() to be able to scrub the stack if KASAN is used.
-	runOnStack([] (Continuation cont, smarter::borrowed_ptr<Thread> thisThread) {
-		scrubStackFrom(thisThread->_userContext.kernelStack.baseAddress(), cont);
-		restoreExecutor(&thisThread->intrImage_);
-	}, getCpuData()->detachedStack.base(), thisThread);
+	waitForResumeCurrent_();
 }
 
 void Thread::interruptCurrent(Interrupt interrupt, FaultImageAccessor image, InterruptInfo info) {
@@ -242,51 +200,96 @@ void Thread::interruptCurrent(Interrupt interrupt, IrqImageAccessor image, Inter
 }
 
 void Thread::launchCurrent_() {
+	waitForResumeCurrent_();
+}
+
+void Thread::waitForResumeCurrent_() {
 	auto thisThread = getCurrentThread();
 
-	bool done = false;
-	while(!done) {
-		auto outcome = asyncBlockCurrentInterruptible(
-			async::lambda([&] (async::cancellation_token ct) {
-				return thisThread->resumeEvent_.async_wait_if(
-					[&] () -> bool {
-						StatelessIrqLock irqLock;
-						auto lock = frg::guard(&thisThread->_mutex);
+	while(true) {
+		// A kill does not cancel this wait: the owner handles the current interrupt first.
+		bool done = false;
+		while(!done) {
+			auto outcome = asyncBlockCurrentInterruptible(
+				async::lambda([&] (async::cancellation_token ct) {
+					return thisThread->resumeEvent_.async_wait_if(
+						[&] () -> bool {
+							StatelessIrqLock irqLock;
+							auto lock = frg::guard(&thisThread->_mutex);
 
-						if (thisThread->intrState_ == IntrState::inInterrupt)
-							return true;
-						assert(thisThread->intrState_ == IntrState::resumeFromInterrupt);
+							if (thisThread->intrState_ == IntrState::inInterrupt)
+								return true;
+							assert(thisThread->intrState_ == IntrState::resumeFromInterrupt);
 
-						thisThread->intrState_ = IntrState::none;
-						done = true;
-						return false;
-					},
-					ct
-				);
-			}),
-			thisThread->pagingWorkQueue().get(),
-			condition::interrupt
-		);
-		if (!outcome)
-			break;
+							thisThread->intrState_ = IntrState::none;
+							done = true;
+							return false;
+						},
+						ct
+					);
+				}),
+				thisThread->pagingWorkQueue().get(),
+				condition::interrupt | condition::kill
+			);
+			if (!outcome)
+				break;
+		}
+
+		if (!done) {
+			assert(thisThread->_pendingConditions.load(std::memory_order_relaxed)
+					& condition::terminate);
+			terminateCurrent_();
+			return;
+		}
+
+		Condition pending;
+		{
+			StatelessIrqLock irqLock;
+
+			pending = thisThread->_pendingConditions.load(std::memory_order_acquire);
+			if (!(pending & (condition::kill | condition::terminate))) {
+				// raiseCondition_() suppresses IPIs while conditions are pending.
+				// Other paths to user mode (syscall, fault and IRQ exits) guarantee this by running
+				// handleThreadReturnToUserMode() until no condition is pending.
+				// This path bypasses that loop and uses a self-IPI instead.
+				if (pending)
+					sendPingIpi(getCpuData());
+				// Use runOnStack() to be able to scrub the stack if KASAN is used.
+				runOnStack([] (Continuation cont, smarter::borrowed_ptr<Thread> thisThread) {
+					scrubStackFrom(thisThread->_userContext.kernelStack.baseAddress(), cont);
+					restoreExecutor(&thisThread->intrImage_);
+				}, getCpuData()->detachedStack.base(), thisThread);
+			}
+		}
+
+		// We handle condition::terminate and condition::kill explicitly here
+		// such that we do not have to rely on the self-IPI above taking priority over usermode execution.
+		if (pending & condition::terminate) {
+			terminateCurrent_();
+			return;
+		}
+		assert(pending & condition::kill);
+
+		ObserveQueue queue;
+		{
+			StatelessIrqLock irqLock;
+			auto lock = frg::guard(&thisThread->_mutex);
+
+			// intrImage_ still holds the user state from which the thread was resumed.
+			assert(thisThread->intrState_ == IntrState::none);
+			thisThread->intrState_ = IntrState::inInterrupt;
+			thisThread->_lastInterrupt = kIntrKilled;
+			thisThread->_interruptInfo = {};
+
+			queue.splice(queue.end(), thisThread->_observeQueue);
+		}
+
+		while(!queue.empty()) {
+			auto node = queue.pop_front();
+			async::execution::set_value(node->receiver,
+					frg::make_tuple(Error::success, kIntrKilled));
+		}
 	}
-
-	if (!done) {
-		auto pending = thisThread->_pendingConditions.fetch_and(
-			~condition::terminate,
-			std::memory_order_relaxed
-		);
-		assert(pending & condition::terminate);
-		terminateCurrent_();
-		return;
-	}
-
-	StatelessIrqLock irqLock;
-	// Use runOnStack() to be able to scrub the stack if KASAN is used.
-	runOnStack([] (Continuation cont, smarter::borrowed_ptr<Thread> thisThread) {
-		scrubStackFrom(thisThread->_userContext.kernelStack.baseAddress(), cont);
-		restoreExecutor(&thisThread->intrImage_);
-	}, getCpuData()->detachedStack.base(), thisThread);
 }
 
 void Thread::terminateCurrent_() {
@@ -363,19 +366,21 @@ void Thread::migrateCurrentToAssignedCpu(ImageAccessor image) {
 				<< " is moved to CPU " << assignedCpu->cpuIndex << frg::endlog;
 
 	this_thread->_setRunState(kRunDeferred);
-	saveExecutor(&this_thread->_executor, image);
 	localScheduler.get().update();
 	Scheduler::suspendCurrent(image.iplState()->current < ipl::noMigration);
 	this_thread->_uninvoke();
 	Scheduler::resume(this_thread.get(), &localScheduler.get(assignedCpu));
 	localScheduler.get().forceReschedule(false);
 
-	runOnStack([] (Continuation cont, ImageAccessor image,
-			frg::unique_lock<Mutex> lock) {
-		scrubStack(image, cont);
-		lock.unlock();
-		localScheduler.get().commitReschedule();
-	}, getCpuData()->detachedStack.base(), image, std::move(lock));
+	// Save the kernel state rather than the image: the thread then continues to handle its conditions
+	// on the assigned CPU instead of returning to user mode while conditions can be pending.
+	forkExecutor([&] {
+		runOnStack([] (Continuation cont, Executor *executor, frg::unique_lock<Mutex> lock) {
+			scrubStack(executor, cont);
+			lock.unlock();
+			localScheduler.get().commitReschedule();
+		}, getCpuData()->detachedStack.base(), &this_thread->_executor, std::move(lock));
+	}, &this_thread->_executor);
 }
 
 template<typename ImageAccessor>
@@ -410,8 +415,12 @@ void Thread::genericHandleConditions(ImageAccessor image) {
 				clearPending(c);
 				interruptCurrent(kIntrRequested, image, {});
 				break;
+			case condition::kill:
+				// Not cleared: the thread never returns from here.
+				interruptCurrent(kIntrKilled, image, {});
+				break;
 			case condition::terminate:
-				clearPending(c);
+				// Not cleared: the thread is never scheduled again after this.
 				terminateCurrent_();
 				break;
 			default:
@@ -456,12 +465,8 @@ void Thread::unblockOther(smarter::borrowed_ptr<Thread> thread) {
 	Scheduler::resume(thread.get());
 }
 
-void Thread::killOther(smarter::borrowed_ptr<Thread>) {
-	// TODO: This function is a no-op.
-	//       We only transition to kRunTerminate when all runnable references
-	//       to this thread have been dropped.
-	//       This is necessary to ensure that WQs can be drained etc.
-	//       Remove or rework this function in the future.
+void Thread::killOther(smarter::borrowed_ptr<Thread> thread) {
+	thread->raiseCondition_(condition::kill);
 }
 
 void Thread::interruptOther(smarter::borrowed_ptr<Thread> thread) {
@@ -479,7 +484,7 @@ Error Thread::resumeOther(smarter::borrowed_ptr<Thread> thread) {
 
 		if(thread->_runState == kRunTerminated)
 			return Error::threadExited;
-		if(thread->intrState_ != IntrState::inInterrupt)
+		if(thread->intrState_ != IntrState::inInterrupt || thread->_lastInterrupt == kIntrKilled)
 			return Error::illegalState;
 
 		thread->intrState_ = IntrState::resumeFromInterrupt;
