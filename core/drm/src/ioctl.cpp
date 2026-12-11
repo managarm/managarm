@@ -1719,7 +1719,12 @@ struct drm_core::File::HandleIoctl {
 		if (logDrmRequests)
 			std::println("core/drm: DRM_IOCTL_GEM_CLOSE({})", req.handle());
 
-		self->_buffers.erase(req.handle());
+		if (self->_buffers.erase(req.handle())) {
+			self->_allocator.free(req.handle());
+			resp.set_error(managarm::fs::Errors::SUCCESS);
+		} else {
+			resp.set_error(managarm::fs::Errors::ILLEGAL_ARGUMENT);
+		}
 
 		auto [send_resp] = co_await helix_ng::exchangeMsgs(
 			conversation,
