@@ -1,5 +1,6 @@
-#include <span>
+#include <bit>
 #include <print>
+#include <span>
 
 #include <arch/dma_structs.hpp>
 #include <frg/bitops.hpp>
@@ -60,6 +61,15 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 	std::vector<drm_core::Assignment> assignments;
 
 	apertureHandle_ = co_await _hwDevice.accessBar(2);
+
+	// Dumb buffers are accessed through the aperture, so they can use as much of the GPU address
+	// space as the aperture covers.
+	auto pci_info = co_await _hwDevice.getPciInfo();
+	size_t aperture_size = pci_info.barInfo[2].length;
+	assert(aperture_size >= kHelPageSize);
+	auto aperture_order = static_cast<unsigned int>(std::bit_width(aperture_size) - 1);
+	_vramAllocator = range_allocator{aperture_order, 12};
+	std::println("gfx/intel-lil: {} MiB of GPU address space for buffers", aperture_size >> 20);
 
 	auto sd = protocols::svrctl::getServerData();
 	std::array<uintptr_t, 2> ports = { 0x3C4, 0x3C5 };
