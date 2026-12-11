@@ -376,6 +376,7 @@ inline constexpr SignalFlags signalOnce = (1 << 1);
 inline constexpr SignalFlags signalReentrant = (1 << 2);
 inline constexpr SignalFlags signalOnStack = (1 << 3);
 inline constexpr SignalFlags signalNoChildWait = (1 << 4);
+inline constexpr SignalFlags signalNoChildStopped = (1 << 5);
 
 struct SignalFlagsView {
 	SignalFlags flags;
@@ -396,6 +397,8 @@ struct std::formatter<SignalFlagsView> : std::formatter<string_view> {
 			joined += "signalOnStack|";
 		if (f.flags & signalNoChildWait)
 			joined += "signalNoChildWait|";
+		if (f.flags & signalNoChildStopped)
+			joined += "signalNoChildStopped|";
 		if (joined.empty())
 			joined = "none|";
 
@@ -601,10 +604,34 @@ using TerminationState = std::variant<
 	TerminationBySignal
 >;
 
+struct StoppedBySignal {
+	int signo;
+};
+
+struct ContinuedBySignal { };
+
+// Stop or continue of a thread group that its parent has not consumed by wait() yet.
+using StopStateChange = std::variant<
+	std::monostate,
+	StoppedBySignal,
+	ContinuedBySignal
+>;
+
+// State change that wait() reports.
+using WaitState = std::variant<
+	std::monostate,
+	TerminationByExit,
+	TerminationBySignal,
+	StoppedBySignal,
+	ContinuedBySignal
+>;
+
 using WaitFlags = uint32_t;
 inline constexpr WaitFlags waitNonBlocking = 1;
 inline constexpr WaitFlags waitLeaveZombie = 2;
 inline constexpr WaitFlags waitExited = 4;
+inline constexpr WaitFlags waitStopped = 8;
+inline constexpr WaitFlags waitContinued = 16;
 
 struct ResourceUsage {
 	uint64_t userTime;
@@ -795,6 +822,13 @@ public:
 	// This MUST only be called from the Process's observation loop.
 	async::result<void> parkWhileStopped();
 
+	// Bracket a wait during which the thread cannot return to userspace: until
+	// endStoppableWait() returns, the thread counts as stopped if its group stops.
+	// endStoppableWait() waits like parkWhileStopped().
+	// These MUST only be called from the Process's observation loop.
+	void beginStoppableWait();
+	async::result<void> endStoppableWait();
+
 	void dumpRegisters();
 
 	// Called when a process is terminated.
@@ -807,7 +841,7 @@ public:
 	struct WaitResult {
 		int pid = 0;
 		uid_t uid = 0;
-		TerminationState state = std::monostate{};
+		WaitState state = std::monostate{};
 		ResourceUsage stats = {};
 	};
 
@@ -922,6 +956,10 @@ private:
 
 	std::shared_ptr<ThreadGroup> tgPointer_;
 	frg::default_list_hook<Process> tgHook_;
+
+	// Set while the thread is inside a stoppable wait.
+	// Protected by processGraphMutex.
+	bool inStoppableWait_ = false;
 
 	helix::UniqueDescriptor _threadPageMemory;
 	helix::Mapping _threadPageMapping;
@@ -1213,6 +1251,10 @@ struct ThreadGroup : std::enable_shared_from_this<ThreadGroup> {
 		return stopSigno_;
 	}
 
+	// Reports the stop to the parent once all threads of the group are stopped. Called whenever
+	// a thread stops or exits; not for exits that terminate the group.
+	void checkStopComplete();
+
 	void setParentDeathSignal(std::optional<int> sig) {
 		parentDeathSignal_ = sig.value_or(0);
 	}
@@ -1317,6 +1359,11 @@ private:
 	// Callers must hold processGraphMutex.
 	void queueSigchldLocked_(int code, int status);
 
+	// Records a stop or continue for wait() and queues SIGCHLD unless the parent opted out.
+	// Returns the parent (if any); the caller raises its notify and signal bells after unlocking.
+	// Callers must hold processGraphMutex exclusively.
+	std::shared_ptr<ThreadGroup> reportStopStateChangeLocked_(StopStateChange event);
+
 	// Protected by processGraphMutex.
 	ThreadGroup *parent_;
 	// The leading thread is kept alive until the thread group is terminated, as we need to expose
@@ -1399,6 +1446,11 @@ private:
 	async::recurring_event notifyTypeChange_;
 	// Protected by processGraphMutex.
 	TerminationState _state;
+	// Protected by processGraphMutex.
+	StopStateChange stopStateChange_;
+	// Whether the stop that is in effect was reported to the parent.
+	// Protected by processGraphMutex.
+	bool stopReported_ = false;
 
 	// Protected by processGraphMutex.
 	std::vector<std::shared_ptr<ThreadGroup>> _children;
