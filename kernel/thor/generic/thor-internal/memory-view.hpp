@@ -17,6 +17,7 @@
 #include <frg/vector.hpp>
 #include <frg/expected.hpp>
 #include <frg/functional.hpp>
+#include <frg/safe_int.hpp>
 #include <physical-buddy.hpp>
 #include <thor-internal/arch-generic/paging.hpp>
 #include <thor-internal/error.hpp>
@@ -407,6 +408,23 @@ enum class DiscardMode : uint8_t {
 	keepDirty,
 };
 
+// Half-open range [first, end) of page indices.
+struct PageRange {
+	uintptr_t first;
+	uintptr_t end;
+};
+
+// Pages that intersect [offset, offset + size), i.e., the byte range widened to page boundaries.
+// lockRange() and unlockRange() use this to agree on the locked pages for unaligned ranges.
+inline std::expected<PageRange, Error> pagesCovering(uintptr_t offset, size_t size) {
+	if(!size)
+		return PageRange{offset >> kPageShift, offset >> kPageShift};
+	uintptr_t last;
+	if(!(frg::safe_int{offset} + frg::safe_int{size - 1}).into(last))
+		return std::unexpected{Error::illegalArgs};
+	return PageRange{offset >> kPageShift, (last >> kPageShift) + 1};
+}
+
 // View on some pages of memory. This is the "frontend" part of a memory object.
 struct MemoryView : RcuProtected {
 protected:
@@ -454,6 +472,7 @@ public:
 	// While a lock is active, results of peekRange() stay consistent.
 	// Locks do *not* force all pages to be available, but once a page is available
 	// (e.g. due to touchRange()), it cannot be evicted until the lock is released.
+	// Unaligned ranges lock every page that they intersect (see pagesCovering()).
 	virtual Error lockRange(uintptr_t offset, size_t size) = 0;
 	virtual void unlockRange(uintptr_t offset, size_t size) = 0;
 
@@ -1419,7 +1438,7 @@ private:
 
 	// Unlock counterpart of lockRange().
 	// Must be called under the SwapSpace mutex.
-	void _unlockPagesLocked(uintptr_t offset, size_t size, bool &raiseDiscard);
+	void _unlockPagesLocked(PageRange pages, bool &raiseDiscard);
 
 	// Kept alive by the HierarchyAllocator that allocated this SwappableMemory.
 	smarter::borrowed_ptr<Hierarchy> _hierarchy;

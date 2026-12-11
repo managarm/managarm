@@ -635,6 +635,9 @@ enum MappingFlags : uint32_t {
 	// PTE dirty bits of this mapping are discarded instead of dirtying the underlying pages.
 	noDirtyTracking = 0x200,
 	// The mapping (after a split: each fragment) holds MemoryView::lockRange() on its view range.
+	// Fragments unlock their own subranges. This only balances because view ranges of mappings
+	// are page-aligned (map() offsets and split points are) and views count locks per page.
+	// TODO: Splitting is unsound once a view locks a large page as a unit.
 	holdsLock = 0x400
 };
 
@@ -816,6 +819,9 @@ public:
 
 	coroutine<frg::expected<Error>>
 	synchronize(VirtualAddr address, size_t length);
+
+	coroutine<frg::expected<Error>>
+	populate(VirtualAddr address, size_t length);
 
 	coroutine<frg::expected<Error>>
 	unmap(VirtualAddr address, size_t length);

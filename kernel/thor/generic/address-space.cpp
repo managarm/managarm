@@ -461,9 +461,11 @@ coroutine<frg::expected<Error, VirtualAddr>>
 VirtualSpace::map(smarter::borrowed_ptr<MemorySlice> slice,
 		VirtualAddr address, size_t offset, size_t length, uint32_t flags) {
 	assert(currentIpl() == ipl::exceptionalWork);
-	assert(length);
 
-	if(!isPageAlignedRange(address, length))
+	if(!length || !isPageAlignedRange(address, length))
+		co_return Error::illegalArgs;
+	// Splitting a held lock with the mapping needs page-aligned view ranges (see holdsLock).
+	if(offset & (kPageSize - 1))
 		co_return Error::illegalArgs;
 
 	size_t endOffset;
@@ -733,9 +735,13 @@ coroutine<frg::expected<Error>>
 VirtualSpace::synchronize(VirtualAddr address, size_t size) {
 	assert(currentIpl() == ipl::exceptionalWork);
 
-	auto misalign = address & (kPageSize - 1);
+	// The end of the range, rounded up to a page boundary, must fit into the address space.
+	VirtualAddr end;
+	if(!(frg::safe_int{address} + frg::safe_int{size}
+			+ frg::safe_int{VirtualAddr{kPageSize - 1}}).into(end))
+		co_return Error::illegalArgs;
 	auto alignedAddress = address & ~(kPageSize - 1);
-	auto alignedSize = (size + misalign + kPageSize - 1) & ~(kPageSize - 1);
+	auto alignedSize = (end & ~(kPageSize - 1)) - alignedAddress;
 
 	size_t overallProgress = 0;
 	while(overallProgress < alignedSize) {
@@ -772,6 +778,19 @@ VirtualSpace::synchronize(VirtualAddr address, size_t size) {
 
 		overallProgress += mappingChunk;
 	}
+
+	co_return {};
+}
+
+coroutine<frg::expected<Error>>
+VirtualSpace::populate(VirtualAddr address, size_t length) {
+	assert(currentIpl() == ipl::exceptionalWork);
+
+	if(!isPageAlignedRange(address, length))
+		co_return Error::illegalArgs;
+
+	for (size_t progress = 0; progress < length; progress += kPageSize)
+		FRG_CO_TRY(co_await handleFault(address + progress, 0, {}));
 
 	co_return {};
 }

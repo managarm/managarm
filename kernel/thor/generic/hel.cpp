@@ -1193,13 +1193,7 @@ HelError doSubmitPopulateSpace(HelHandle handle, smarter::shared_ptr<IpcQueue> q
 	[](smarter::shared_ptr<DmaSpace, BindableHandle> space, uintptr_t addr, size_t len,
 			smarter::shared_ptr<IpcQueue> queue, uintptr_t context,
 			enable_detached_coroutine) -> void {
-		frg::expected<Error> outcome{};
-
-		for (size_t progress = 0; progress < len; progress += kPageSize) {
-			outcome = co_await onExceptionalWq(space->handleFault(addr + progress, 0, {}));
-			if (!outcome)
-				break;
-		}
+		auto outcome = co_await onExceptionalWq(space->populate(addr, len));
 
 		HelSimpleResult helResult{.error = kHelErrNone, .reserved = {}};
 		if (!outcome)
@@ -1740,16 +1734,7 @@ struct MapMemoryOperands {
 };
 
 std::expected<MapMemoryOperands, Error> resolveMapMemory(HelHandle memory_handle,
-		HelHandle space_handle, void *pointer, uintptr_t offset, size_t length, uint32_t flags) {
-	if(length == 0)
-		return std::unexpected{Error::illegalArgs};
-	if((uintptr_t)pointer % kPageSize != 0)
-		return std::unexpected{Error::illegalArgs};
-	if(offset % kPageSize != 0)
-		return std::unexpected{Error::illegalArgs};
-	if(length % kPageSize != 0)
-		return std::unexpected{Error::illegalArgs};
-
+		HelHandle space_handle, void *pointer, uint32_t flags) {
 	auto this_thread = getCurrentThread();
 	auto this_universe = this_thread->getUniverse();
 
@@ -1881,8 +1866,6 @@ std::expected<MapMemoryOperands, Error> resolveMapMemory(HelHandle memory_handle
 		map_flags |= AddressSpace::kMapPreferTop;
 	}
 
-	// TODO: check proper alignment
-
 	if(!isVspace && (map_flags & AddressSpace::kMapFixed) && !pointer)
 		return std::unexpected{Error::illegalArgs}; // Non-vspaces aren't allowed to map at NULL
 
@@ -1894,7 +1877,7 @@ std::expected<MapMemoryOperands, Error> resolveMapMemory(HelHandle memory_handle
 HelError helMapMemory(HelHandle memory_handle, HelHandle space_handle,
 		void *pointer, uintptr_t offset, size_t length, uint32_t flags, void **actualPointer) {
 	auto operandsOutcome = resolveMapMemory(memory_handle, space_handle,
-			pointer, offset, length, flags);
+			pointer, flags);
 	if(!operandsOutcome)
 		return translateError(operandsOutcome.error());
 	auto operands = std::move(*operandsOutcome);
@@ -1916,7 +1899,7 @@ HelError doSubmitMapMemory(HelHandle memoryHandle, HelHandle spaceHandle,
 		smarter::shared_ptr<IpcQueue> queue, void *pointer, uintptr_t offset, size_t length,
 		uint32_t flags, uintptr_t context) {
 	auto operandsOutcome = resolveMapMemory(memoryHandle, spaceHandle,
-			pointer, offset, length, flags);
+			pointer, flags);
 	if(!operandsOutcome)
 		return translateError(operandsOutcome.error());
 
