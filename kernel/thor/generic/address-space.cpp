@@ -782,6 +782,9 @@ coroutine<frg::expected<Error>>
 VirtualSpace::populate(VirtualAddr address, size_t length) {
 	assert(currentIpl() == ipl::exceptionalWork);
 
+	if(!isPageAlignedRange(address, length))
+		co_return Error::illegalArgs;
+
 	for (size_t progress = 0; progress < length; progress += kPageSize)
 		FRG_CO_TRY(co_await handleFault(address + progress, 0, {}));
 
