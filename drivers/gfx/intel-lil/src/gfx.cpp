@@ -85,6 +85,7 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 	gttScratch_ = arch::dma_buffer{&_pool, 0x1000};
 	co_await dmaSpace_.ensure_mapped(gttScratch_);
 	uintptr_t phys = dmaSpace_.iova_of(gttScratch_);
+	gttScratchPhys_ = phys;
 
 	for (size_t i = 0; i < _gpu->gtt_size / 8; i++) {
 		_gpu->vmem_map(_gpu, phys, i << 12);
@@ -268,7 +269,6 @@ GfxDevice::createDumb(uint32_t width, uint32_t height, uint32_t bpp) {
 
 	auto mapping = installMapping(buffer.get());
 	buffer->setupMapping(mapping);
-	bos_.push_back(buffer);
 	return std::make_pair(std::move(buffer), pitch);
 }
 
@@ -499,6 +499,17 @@ GfxDevice::BufferObject::BufferObject(
   allocationHandle_{std::move(allocationHandle)},
   apertureHandle_{std::move(apertureHandle)} {
 	_size = (_size + (kHelPageSize - 1)) & ~(kHelPageSize - 1);
+}
+
+GfxDevice::BufferObject::~BufferObject() {
+	// The GTT entries point to the scratch page again before the pages and the range are reused.
+	auto gpu = _device->_gpu;
+	for (size_t page = 0; page < _size; page += 0x1000)
+		gpu->vmem_map(gpu, _device->gttScratchPhys_, _gpuAddr + page);
+
+	_device->_vramAllocator.free(_gpuAddr, _size);
+	if (getMapping() != static_cast<uint64_t>(-1))
+		_device->uninstallMapping(this);
 }
 
 GpuAddr GfxDevice::BufferObject::getAddress() { return _gpuAddr; }

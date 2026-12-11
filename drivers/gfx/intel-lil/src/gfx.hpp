@@ -29,6 +29,8 @@ private:
 	arch::contiguous_pool _pool{&_dmaRealm, {.addressBits = 64}};
 
 	arch::dma_buffer gttScratch_;
+	// The address that unused GTT entries point to.
+	uintptr_t gttScratchPhys_ = 0;
 
 public:
 	struct BufferObject final : drm_core::BufferObject, std::enable_shared_from_this<BufferObject> {
@@ -41,6 +43,7 @@ public:
 		    uint32_t height,
 		    size_t size
 		);
+		~BufferObject() override;
 
 		std::shared_ptr<drm_core::BufferObject> sharedBufferObject() override;
 		size_t getSize() override;
@@ -48,7 +51,7 @@ public:
 
 		GpuAddr getAddress();
 	private:
-		[[maybe_unused]] GfxDevice *_device;
+		GfxDevice *_device;
 		GpuAddr _gpuAddr;
 		size_t _size;
 		arch::dma_buffer allocationHandle_;
@@ -121,7 +124,6 @@ private:
 	std::vector<std::shared_ptr<Crtc>> crtcs_;
 	std::vector<std::shared_ptr<Connector>> connectors_;
 	std::vector<std::shared_ptr<Encoder>> encoders_;
-	std::vector<std::shared_ptr<BufferObject>> bos_;
 
 	helix::UniqueDescriptor dmaSpaceHandle_;
 	arch::dma_space dmaSpace_;
