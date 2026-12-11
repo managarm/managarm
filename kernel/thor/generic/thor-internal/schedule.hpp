@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include <frg/list.hpp>
+#include <frg/optional.hpp>
 #include <frg/pairing_heap.hpp>
 #include <frg/spinlock.hpp>
 #include <thor-internal/cpu-data.hpp>
@@ -102,11 +103,17 @@ private:
 	// While the entity is queued, it is protected by the mutex of the entity's scheduler.
 	bool migratable_;
 
+	// Links pending entities into Scheduler::_pendingList and active ones into Scheduler::waitOrder_.
 	frg::default_list_hook<ScheduleEntity> listHook;
 	frg::pairing_heap_hook<ScheduleEntity> heapHook;
 
 	uint64_t _refClock;
 	uint64_t _runTime;
+
+	// Time at which the entity started to wait for the CPU and its _runTime at that time.
+	// See Scheduler::waitOrder_ for when the wait ends.
+	uint64_t waitClock_;
+	uint64_t waitRunTime_;
 
 	// Scheduler::_systemProgress value at some slice T.
 	// Invariant: This entity's state did not change since T.
@@ -233,7 +240,8 @@ public:
 
 private:
 	void _unschedule(bool migratable);
-	void _schedule();
+	// Picks starved for a forced slice unless it is null; then, the top of the wait queue is picked.
+	void _schedule(ScheduleEntity *starved);
 
 	// Removes the entity from the wait queue if another CPU may run it.
 	// On success, the entity is in state ScheduleState::attached.
@@ -242,6 +250,12 @@ private:
 	// Ask the load balancer for a thread that waits for another CPU and schedule it.
 	// Precondition: _scheduled is the idle task and no locks are held.
 	void _steal();
+
+	// Returns the entity that waits longest for this CPU, i.e., the first one that is not running.
+	ScheduleEntity *_longestWaiting();
+	// Returns the longest waiting entity if a forced slice is due for it.
+	// The running entity does not wait, so this is called before it is unscheduled.
+	ScheduleEntity *_starved();
 
 private:
 	// Makes the CPU of this scheduler call into checkPreemption() soon.
@@ -272,6 +286,19 @@ private:
 		ScheduleGreater
 	> _waitQueue;
 
+	// Active entities (including the running one) in the order in which they started to wait.
+	// The wait of an entity ends when it is suspended or once it got starvationQuantum of CPU time;
+	// in the latter case, it starts to wait again.
+	// Protected by _mutex.
+	frg::intrusive_list<
+		ScheduleEntity,
+		frg::locate_member<
+			ScheduleEntity,
+			frg::default_list_hook<ScheduleEntity>,
+			&ScheduleEntity::listHook
+		>
+	> waitOrder_;
+
 	// Protected by _mutex.
 	size_t _numWaiting = 0;
 
@@ -287,6 +314,19 @@ private:
 
 	// Start of the current timeslice.
 	uint64_t _sliceClock;
+
+	// Whether the running entity runs a forced slice, which ends starvationQuantum after _sliceClock.
+	// Protected by _mutex.
+	bool forcedSlice_ = false;
+
+	// Budget for forced slices in ns; a forced slice needs the full reserve.
+	// It refills in real time and forced slices drain it reserveDivisor times as fast.
+	// Protected by _mutex.
+	int64_t reserve_;
+
+	// Deadline of the time slice that _updatePreemption() armed, until that function sees it expire.
+	// Only accessed by this CPU.
+	frg::optional<uint64_t> sliceDeadline_;
 
 	// This variables stores sum{t = 0, ... T} w(t)/n(t).
 	// This allows us to easily track u_p(T) for all waiting processes.

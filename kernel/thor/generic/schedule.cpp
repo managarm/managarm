@@ -6,6 +6,7 @@
 #include <thor-internal/debug.hpp>
 #include <thor-internal/idle.hpp>
 #include <thor-internal/load-balancing.hpp>
+#include <thor-internal/metrics.hpp>
 #include <thor-internal/rcu.hpp>
 #include <thor-internal/schedule.hpp>
 #include <thor-internal/thread.hpp>
@@ -26,6 +27,15 @@ namespace {
 
 	// Minimum length of a preemption time slice in ns.
 	constexpr int64_t sliceGranularity = 10'000'000;
+
+	// An entity that waits for starvationBound ns gets a forced slice of starvationQuantum ns,
+	// whatever its priority. See Scheduler::waitOrder_ for when the wait of an entity ends.
+	constexpr int64_t starvationBound = 100'000'000;
+	constexpr int64_t starvationQuantum = 5'000'000;
+
+	// Forced slices get at most 1/reserveDivisor of the CPU time, see Scheduler::reserve_.
+	constexpr int64_t reserveDivisor = 20;
+	constexpr int64_t reserveCapacity = starvationQuantum * reserveDivisor;
 
 	struct IdleTask final : ScheduleEntity {
 		IdleTask()
@@ -114,6 +124,7 @@ ScheduleEntity::ScheduleEntity(ScheduleType type, bool pinned)
 : type_{type}, pinned_{pinned}, _scheduler{nullptr}, state{ScheduleState::null}, priority{0},
 		migratable_{!pinned},
 		_refClock{0}, _runTime{0},
+		waitClock_{0}, waitRunTime_{0},
 		refProgress{0}, baseUnfairness{0} { }
 
 ScheduleEntity::~ScheduleEntity() {
@@ -251,6 +262,7 @@ void Scheduler::suspendCurrent(bool migratable) {
 
 	// Update the unfairness on suspend.
 	self->_updateEntityStats(entity);
+	self->waitOrder_.erase(self->waitOrder_.iterator_to(entity));
 	entity->state = ScheduleState::attached;
 	entity->migratable_ = migratable && !entity->pinned_;
 
@@ -258,7 +270,7 @@ void Scheduler::suspendCurrent(bool migratable) {
 }
 
 Scheduler::Scheduler(CpuData *cpuContext)
-: _cpuContext{cpuContext}, _current{&globalIdleTask.get()} { }
+: _cpuContext{cpuContext}, _current{&globalIdleTask.get()}, reserve_{reserveCapacity} { }
 
 Progress Scheduler::_liveUnfairness(const ScheduleEntity *entity) {
 	assert(entity->type() == ScheduleType::regular);
@@ -284,7 +296,8 @@ int64_t Scheduler::_liveRuntime(const ScheduleEntity *entity) {
 }
 
 void Scheduler::suppressRenewalUntilInterrupt() {
-	if (getPreemptionDeadline())
+	// Once the timer fired, the preemption check that it requested must not be suppressed.
+	if (sliceDeadline_ && getPreemptionDeadline())
 		_mustCallPreemption = false;
 }
 
@@ -333,6 +346,12 @@ void Scheduler::_updateState() {
 	if(n)
 		_systemProgress += deltaTime * static_cast<Progress>(fixedInverse(n));
 
+	if(forcedSlice_) {
+		reserve_ -= static_cast<int64_t>(deltaTime) * reserveDivisor;
+	}else{
+		reserve_ = frg::min(reserve_ + static_cast<int64_t>(deltaTime), reserveCapacity);
+	}
+
 	if(running)
 		_updateRunningEntity(running);
 }
@@ -346,9 +365,12 @@ void Scheduler::_updateQueue() {
 		// Update the unfairness reference.
 		entity->refProgress = _systemProgress;
 		entity->_refClock = _refClock;
+		entity->waitClock_ = _refClock;
+		entity->waitRunTime_ = entity->_runTime;
 		entity->state = ScheduleState::active;
 
 		_waitQueue.push(entity);
+		waitOrder_.push_back(entity);
 		_numWaiting++;
 	}
 }
@@ -383,11 +405,19 @@ bool Scheduler::maybeReschedule(bool migratable) {
 		return diff < 0;
 	};
 
-	if(!wantToSchedule())
+	// Entities of higher priority do not cut a forced slice short.
+	if(forcedSlice_) {
+		if(_refClock - _sliceClock < static_cast<uint64_t>(starvationQuantum))
+			return false;
+		forcedSlice_ = false;
+	}
+
+	auto starved = _starved();
+	if(!starved && !wantToSchedule())
 		return false;
 
 	_unschedule(migratable);
-	_schedule();
+	_schedule(starved);
 	return true;
 }
 
@@ -395,9 +425,10 @@ void Scheduler::forceReschedule(bool migratable) {
 	assert(!intsAreEnabled());
 	auto lock = frg::guard(&_mutex);
 
+	auto starved = _starved();
 	if(_current)
 		_unschedule(migratable);
-	_schedule();
+	_schedule(starved);
 }
 
 [[noreturn]] void Scheduler::commitReschedule() {
@@ -418,8 +449,7 @@ void Scheduler::forceReschedule(bool migratable) {
 		_sliceClock = _refClock;
 		_mustCallPreemption = false;
 
-		if(!getPreemptionDeadline())
-			_updatePreemption();
+		_updatePreemption();
 	}
 
 	currentRunnable()->invoke();
@@ -431,8 +461,7 @@ void Scheduler::renewSchedule() {
 
 	_mustCallPreemption = false;
 
-	if(!getPreemptionDeadline())
-		_updatePreemption();
+	_updatePreemption();
 }
 
 ScheduleEntity *Scheduler::currentRunnable() {
@@ -457,9 +486,11 @@ void Scheduler::_unschedule(bool migratable) {
 	_current = nullptr;
 }
 
-void Scheduler::_schedule() {
+void Scheduler::_schedule(ScheduleEntity *starved) {
 	assert(!_current);
 	assert(!_scheduled);
+
+	forcedSlice_ = false;
 
 	if(_waitQueue.empty()) {
 		if(logScheduling)
@@ -468,8 +499,16 @@ void Scheduler::_schedule() {
 		return;
 	}
 
-	auto entity = _waitQueue.top();
-	_waitQueue.pop();
+	// A starved entity runs before the entity that the order of the wait queue prefers.
+	auto entity = starved;
+	if(entity) {
+		_waitQueue.remove(entity);
+		forcedSlice_ = true;
+		forcedSlicesCounter.add();
+	}else{
+		entity = _waitQueue.top();
+		_waitQueue.pop();
+	}
 	_numWaiting--;
 	numQueued_.fetch_sub(1, std::memory_order_relaxed);
 	entity->migratable_ = false;
@@ -512,7 +551,24 @@ void Scheduler::_steal() {
 	// The stolen thread is pending on this scheduler.
 	_updateQueue();
 	_scheduled = nullptr;
-	_schedule();
+	_schedule(_starved());
+}
+
+ScheduleEntity *Scheduler::_longestWaiting() {
+	for(auto entity : waitOrder_) {
+		if(entity != _current && entity != _scheduled)
+			return entity;
+	}
+	return nullptr;
+}
+
+ScheduleEntity *Scheduler::_starved() {
+	if(reserve_ < reserveCapacity)
+		return nullptr;
+	auto entity = _longestWaiting();
+	if(!entity || _refClock - entity->waitClock_ < static_cast<uint64_t>(starvationBound))
+		return nullptr;
+	return entity;
 }
 
 ScheduleEntity *Scheduler::peekMigratable() {
@@ -541,6 +597,7 @@ bool Scheduler::_takeQueued(ScheduleEntity *entity) {
 	// The progress rate depends on _numWaiting, so account for the time up to now first.
 	_updateState();
 	_waitQueue.remove(entity);
+	waitOrder_.erase(waitOrder_.iterator_to(entity));
 	_numWaiting--;
 	numQueued_.fetch_sub(1, std::memory_order_relaxed);
 	// Credit the time that the entity waited on this CPU.
@@ -556,21 +613,44 @@ void Scheduler::_updatePreemption() {
 	if(disablePreemption)
 		return;
 
-	// Disable preemption if there are no other threads.
-	if(_waitQueue.empty())
-		return;
+	auto wantSlice = [this] () -> bool {
+		// Disable preemption if there are no other threads.
+		if(_waitQueue.empty())
+			return false;
 
-	// If there was no current entity, we would have rescheduled.
-	assert(_current);
-	assert(_current->type() == ScheduleType::regular);
-	assert(_current->state == ScheduleState::active);
+		// If there was no current entity, we would have rescheduled.
+		assert(_current);
+		assert(_current->type() == ScheduleType::regular);
+		assert(_current->state == ScheduleState::active);
 
-	// Disable preemption if we have higher priority.
-	// Lower priority is only possible after a setPriority(), which requests a preemption check.
-	if(ScheduleEntity::orderPriority(_current, _waitQueue.top()) < 0)
-		return;
+		// Disable preemption if we have higher priority.
+		// Lower priority is only possible after a setPriority(), which requests a preemption check.
+		if(ScheduleEntity::orderPriority(_current, _waitQueue.top()) < 0)
+			return false;
 
-	setPreemptionDeadline(getClockNanos() + sliceGranularity);
+		return true;
+	};
+
+	// An armed slice is kept until it expires since arming it again would postpone the preemption.
+	auto now = getClockNanos();
+	if(sliceDeadline_ && now >= *sliceDeadline_)
+		sliceDeadline_ = frg::null_opt;
+	if(!sliceDeadline_ && wantSlice())
+		sliceDeadline_ = now + sliceGranularity;
+
+	// Also preempt when a forced slice ends or when the next one is due, see _starved().
+	frg::optional<uint64_t> forcedDeadline;
+	if(forcedSlice_) {
+		forcedDeadline = _sliceClock + starvationQuantum;
+	}else if(auto entity = _longestWaiting(); entity) {
+		forcedDeadline = frg::max(entity->waitClock_ + starvationBound,
+				_refClock + (reserveCapacity - reserve_));
+	}
+
+	auto deadline = sliceDeadline_;
+	if(forcedDeadline && (!deadline || *forcedDeadline < *deadline))
+		deadline = forcedDeadline;
+	setPreemptionDeadline(deadline);
 }
 
 void Scheduler::_updateRunningEntity(ScheduleEntity *entity) {
@@ -585,6 +665,15 @@ void Scheduler::_updateRunningEntity(ScheduleEntity *entity) {
 				<< " us (" << _numWaiting << " waiting threads)" << frg::endlog;
 	entity->baseUnfairness -= _numWaiting * delta_progress;
 	entity->refProgress = _systemProgress;
+
+	// Once the entity got its quantum, it waits for the next one.
+	auto runTime = static_cast<uint64_t>(_liveRuntime(entity));
+	if(runTime - entity->waitRunTime_ >= starvationQuantum) {
+		waitOrder_.erase(waitOrder_.iterator_to(entity));
+		entity->waitClock_ = _refClock;
+		entity->waitRunTime_ = runTime;
+		waitOrder_.push_back(entity);
+	}
 }
 
 void Scheduler::_updateWaitingEntity(ScheduleEntity *entity) {
