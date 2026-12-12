@@ -16,6 +16,7 @@
 #include <frg/list.hpp>
 #include <helix/clock.hpp>
 #include <helix/ipc.hpp>
+#include <helix/timer.hpp>
 #include <protocols/hw/client.hpp>
 #include <protocols/kernlet/compiler.hpp>
 #include <protocols/mbus/client.hpp>
@@ -214,9 +215,22 @@ Controller::Controller(
 }
 
 async::result<void> Controller::initialize() {
-	// Host controller reset.
+	// Host controller reset. sif already took the controller over from the BIOS.
+	_ioSpace.store(op_regs::irqEnable, arch::bit_value<uint16_t>{0});
+	_ioSpace.store(op_regs::command, arch::bit_value<uint16_t>{0});
 	_ioSpace.store(op_regs::command, command::hostReset(true));
-	while((_ioSpace.load(op_regs::command) & command::hostReset) != 0) { }
+	bool resetDone = false;
+	for(int i = 0; i < 100; i++) {
+		if(!(_ioSpace.load(op_regs::command) & command::hostReset)) {
+			resetDone = true;
+			break;
+		}
+		co_await helix::sleepFor(100'000);
+	}
+	if(!resetDone) {
+		std::cout << "\e[31muhci: Host controller reset timed out\e[39m" << std::endl;
+		co_return;
+	}
 
 	co_await _hwDevice.enableDma(false);
 
