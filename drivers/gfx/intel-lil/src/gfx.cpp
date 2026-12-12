@@ -1,5 +1,8 @@
-#include <span>
+#include <algorithm>
+#include <bit>
 #include <print>
+#include <span>
+#include <unordered_set>
 
 #include <arch/dma_structs.hpp>
 #include <frg/bitops.hpp>
@@ -10,7 +13,18 @@
 #include "debug.hpp"
 #include "gfx.hpp"
 
-void convertDrmModeInfo(drm_mode_modeinfo &r, LilModeInfo &lil) {
+namespace {
+
+// The connection states of libdrm's drmModeConnection.
+constexpr uint32_t connectorConnected = 1;
+constexpr uint32_t connectorDisconnected = 2;
+
+// lil's sync polarities, as read from the EDID.
+constexpr int lilSyncUnspecified = 0;
+constexpr int lilSyncNegative = 1;
+
+drm_mode_modeinfo toDrmMode(const LilModeInfo &lil) {
+	drm_mode_modeinfo r{};
 	r.clock = lil.clock;
 	r.hdisplay = static_cast<uint16_t>(lil.hactive);
 	r.hsync_start = static_cast<uint16_t>(lil.hsyncStart);
@@ -20,9 +34,49 @@ void convertDrmModeInfo(drm_mode_modeinfo &r, LilModeInfo &lil) {
 	r.vsync_start = static_cast<uint16_t>(lil.vsyncStart);
 	r.vsync_end = static_cast<uint16_t>(lil.vsyncEnd);
 	r.vtotal = static_cast<uint16_t>(lil.vtotal);
+
+	uint64_t pixels = uint64_t{r.htotal} * r.vtotal;
+	if (pixels)
+		r.vrefresh = static_cast<uint32_t>((uint64_t{r.clock} * 1000 + pixels / 2) / pixels);
+
+	// Without a polarity in the EDID, keep what was reported before lil knew it.
+	r.flags |= lil.hsyncPolarity == lilSyncNegative ? DRM_MODE_FLAG_NHSYNC : DRM_MODE_FLAG_PHSYNC;
+	r.flags |= lil.vsyncPolarity == lilSyncNegative || lil.vsyncPolarity == lilSyncUnspecified
+	               ? DRM_MODE_FLAG_NVSYNC
+	               : DRM_MODE_FLAG_PVSYNC;
+
+	r.type = DRM_MODE_TYPE_DRIVER;
+	auto name = std::to_string(r.hdisplay) + "x" + std::to_string(r.vdisplay);
+	strncpy(r.name, name.c_str(), sizeof(r.name) - 1);
+	return r;
 }
 
-void convertLilModeInfo(LilModeInfo &r, drm_mode_modeinfo &drm) {
+// Whether two modes have the same timings; flags, type and name don't matter.
+bool sameTimings(const drm_mode_modeinfo &a, const drm_mode_modeinfo &b) {
+	return a.clock == b.clock && a.hdisplay == b.hdisplay && a.hsync_start == b.hsync_start
+	       && a.hsync_end == b.hsync_end && a.htotal == b.htotal && a.vdisplay == b.vdisplay
+	       && a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal;
+}
+
+const char *lilErrorName(LilError err) {
+	switch (err) {
+		case LIL_SUCCESS:
+			return "success";
+		case LIL_TIMEOUT:
+			return "timeout";
+		case LIL_INVALID_PLL:
+			return "no PLL configuration";
+		case LIL_NO_RESOURCES:
+			return "out of display resources";
+		case LIL_UNSUPPORTED:
+			return "unsupported";
+	}
+	return "unknown error";
+}
+
+} // namespace
+
+void convertLilModeInfo(LilModeInfo &r, const drm_mode_modeinfo &drm) {
 	r.clock = drm.clock;
 	r.hactive = drm.hdisplay;
 	r.hsyncStart = drm.hsync_start;
@@ -61,6 +115,15 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 
 	apertureHandle_ = co_await _hwDevice.accessBar(2);
 
+	// Dumb buffers are accessed through the aperture, so they can use as much of the GPU address
+	// space as the aperture covers.
+	auto pci_info = co_await _hwDevice.getPciInfo();
+	size_t aperture_size = pci_info.barInfo[2].length;
+	assert(aperture_size >= kHelPageSize);
+	auto aperture_order = static_cast<unsigned int>(std::bit_width(aperture_size) - 1);
+	_vramAllocator = range_allocator{aperture_order, 12};
+	std::println("gfx/intel-lil: {} MiB of GPU address space for buffers", aperture_size >> 20);
+
 	auto sd = protocols::svrctl::getServerData();
 	std::array<uintptr_t, 2> ports = { 0x3C4, 0x3C5 };
 	HelHandle handle;
@@ -75,6 +138,7 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 	gttScratch_ = arch::dma_buffer{&_pool, 0x1000};
 	co_await dmaSpace_.ensure_mapped(gttScratch_);
 	uintptr_t phys = dmaSpace_.iova_of(gttScratch_);
+	gttScratchPhys_ = phys;
 
 	for (size_t i = 0; i < _gpu->gtt_size / 8; i++) {
 		_gpu->vmem_map(_gpu, phys, i << 12);
@@ -83,13 +147,12 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 	for (size_t i = 0; i < _gpu->num_connectors; i++) {
 		LilConnector *lil_con = &_gpu->connectors[i];
 
-		if constexpr (logLilVerbose) {
+		if constexpr (logLilVerbose)
 			printf("gfx/intel-lil: Connector %zd, ID: %u\n", i, lil_con->id);
 
-			if (!lil_con->is_connected) {
-				printf(" cannot be used!\n");
-				continue;
-			}
+		if (!lil_con->is_connected) {
+			printf("gfx/intel-lil: Connector ID %u cannot be used!\n", lil_con->id);
+			continue;
 		}
 
 		LilCrtc *lil_crtc = lil_con->crtc;
@@ -130,89 +193,51 @@ async::result<std::unique_ptr<drm_core::Configuration>> GfxDevice::initialize() 
 		setupMinDimensions(0, 0);
 		setupMaxDimensions(16384, 16384);
 
-		if (lil_con->is_connected(_gpu, lil_con) && lil_con->get_connector_info) {
-			auto encoder = std::make_shared<Encoder>(this);
-			encoder->setupWeakPtr(encoder);
-			registerObject(encoder.get());
+		// Connectors are registered whether or not a display is connected, as probe() picks up
+		// displays connected later.
+		auto encoder = std::make_shared<Encoder>(this);
+		encoder->setupWeakPtr(encoder);
+		registerObject(encoder.get());
 
-			auto con = std::make_shared<Connector>(this, lil_con);
-			con->setupWeakPtr(con);
-			con->setupState(con);
-			registerObject(con.get());
+		auto con = std::make_shared<Connector>(this, lil_con);
+		con->setupWeakPtr(con);
+		con->setupState(con);
+		registerObject(con.get());
 
-			assignments.push_back(drm_core::Assignment::withInt(con, dpmsProperty(), 3));
-			assignments.push_back(drm_core::Assignment::withModeObj(con, crtcIdProperty(), nullptr));
+		assignments.push_back(drm_core::Assignment::withInt(con, dpmsProperty(), 3));
+		assignments.push_back(drm_core::Assignment::withModeObj(con, crtcIdProperty(), nullptr));
 
-			encoder->setCurrentCrtc(crtc.get());
-			encoder->setupPossibleCrtcs({crtc.get()});
-			encoder->setupPossibleClones({encoder.get()});
-			encoder->setupEncoderType(0);
+		encoder->setCurrentCrtc(crtc.get());
+		encoder->setupPossibleCrtcs({crtc.get()});
+		encoder->setupPossibleClones({encoder.get()});
+		encoder->setupEncoderType(0);
 
-			con->setupPossibleEncoders({encoder.get()});
-			con->setCurrentEncoder(encoder.get());
-			con->setCurrentStatus(1);
-			con->setupSubpixel(0);
+		con->setupPossibleEncoders({encoder.get()});
+		con->setCurrentEncoder(encoder.get());
+		con->setupSubpixel(0);
 
-			setupEncoder(encoder.get());
-			attachConnector(con.get());
-
-			encoders_.push_back(encoder);
-			connectors_.push_back(con);
-
-			switch (lil_con->type) {
-				case EDP:
-					con->setConnectorType(DRM_MODE_CONNECTOR_eDP);
-					break;
-				case DISPLAYPORT:
-					con->setConnectorType(DRM_MODE_CONNECTOR_DisplayPort);
-					break;
-				case HDMI:
-					con->setConnectorType(DRM_MODE_CONNECTOR_HDMIA);
-					break;
-				case LVDS:
-					con->setConnectorType(DRM_MODE_CONNECTOR_LVDS);
-					break;
-			}
-
-			std::vector<drm_mode_modeinfo> supported_modes;
-
-			LilConnectorInfo info = {};
-			info = lil_con->get_connector_info(_gpu, lil_con);
-
-			for (size_t j = 0; j < info.num_modes; j++) {
-				if (!info.modes[j].hactive || !info.modes[j].vactive || !info.modes[j].clock) {
-					continue;
-				}
-
-				if constexpr (logLilVerbose)
-					printf(
-					    "\tmode %dx%d clock %u\n",
-					    info.modes[j].hactive,
-					    info.modes[j].vactive,
-					    info.modes[j].clock
-					);
-
-				auto name = std::to_string(info.modes[j].hactive) + "x"
-				            + std::to_string(info.modes[j].vactive);
-
-				drm_mode_modeinfo drm_mode{
-				    .flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC,
-				    .type = DRM_MODE_TYPE_DRIVER,
-				};
-
-				strncpy(drm_mode.name, name.c_str(), sizeof(drm_mode.name));
-
-				if (!j)
-					drm_mode.type |= DRM_MODE_TYPE_PREFERRED;
-
-				convertDrmModeInfo(drm_mode, info.modes[j]);
-				supported_modes.push_back(drm_mode);
-			}
-
-			lil_free(info.modes);
-
-			con->setModeList(supported_modes);
+		switch (lil_con->type) {
+			case EDP:
+				con->setConnectorType(DRM_MODE_CONNECTOR_eDP);
+				break;
+			case DISPLAYPORT:
+				con->setConnectorType(DRM_MODE_CONNECTOR_DisplayPort);
+				break;
+			case HDMI:
+				con->setConnectorType(DRM_MODE_CONNECTOR_HDMIA);
+				break;
+			case LVDS:
+				con->setConnectorType(DRM_MODE_CONNECTOR_LVDS);
+				break;
 		}
+
+		con->refresh();
+
+		setupEncoder(encoder.get());
+		attachConnector(con.get());
+
+		encoders_.push_back(encoder);
+		connectors_.push_back(con);
 
 		lil_crtc->shutdown(_gpu, lil_crtc);
 	}
@@ -258,7 +283,6 @@ GfxDevice::createDumb(uint32_t width, uint32_t height, uint32_t bpp) {
 
 	auto mapping = installMapping(buffer.get());
 	buffer->setupMapping(mapping);
-	bos_.push_back(buffer);
 	return std::make_pair(std::move(buffer), pitch);
 }
 
@@ -306,9 +330,58 @@ bool GfxDevice::Configuration::capture(
 		std::cout << "gfx/intel-lil: Configuration capture" << std::endl;
 
 	for (auto &assign : assignment) {
-		auto validated = assign.property->validate(assign);
-		assert(validated);
+		if (!assign.property->validate(assign))
+			return false;
 		assign.property->writeToState(assign, state);
+	}
+
+	// Every CRTC that is active after this commit, with its mode. CRTCs that the commit does not
+	// touch keep their current state.
+	std::vector<LilCrtc *> lil_crtcs;
+	std::vector<LilModeInfo> lil_modes;
+	for (auto &crtc : _device->crtcs_) {
+		auto it = state->crtc_states().find(crtc->id());
+		bool touched = it != state->crtc_states().end();
+		auto crtc_state = touched ? it->second : crtc->drmState();
+
+		if (bool(crtc_state->mode) != crtc_state->active)
+			return false;
+		if (!crtc_state->active)
+			continue;
+
+		auto drm_mode = reinterpret_cast<const drm_mode_modeinfo *>(crtc_state->mode->data());
+
+		// Only modes that the connector reported can be set.
+		if (touched && (crtc_state->modeChanged || crtc_state->activeChanged)) {
+			auto con = _device->connectorOf(crtc->_lil);
+			if (!con || std::ranges::none_of(con->modeList(), [&](const drm_mode_modeinfo &mode) {
+				    return sameTimings(mode, *drm_mode);
+			    })) {
+				std::println(
+				    "gfx/intel-lil: rejecting mode {}x{} at {} kHz, which the connector does not "
+				    "support",
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    drm_mode->clock
+				);
+				return false;
+			}
+		}
+
+		LilModeInfo lil_mode{};
+		convertLilModeInfo(lil_mode, *drm_mode);
+		lil_crtcs.push_back(crtc->_lil);
+		lil_modes.push_back(lil_mode);
+	}
+
+	// lil knows whether the hardware can drive all of the modes at once.
+	auto gpu = _device->_gpu;
+	if (gpu->check_modeset) {
+		auto err = gpu->check_modeset(gpu, lil_crtcs.size(), lil_crtcs.data(), lil_modes.data());
+		if (err != LIL_SUCCESS) {
+			std::println("gfx/intel-lil: rejecting modeset: {}", lilErrorName(err));
+			return false;
+		}
 	}
 
 	return true;
@@ -321,13 +394,36 @@ void GfxDevice::Configuration::commit(std::unique_ptr<drm_core::AtomicState> sta
 }
 
 async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::AtomicState> state) {
+	auto gpu = _device->_gpu;
+
+	auto update_surface = [&](GfxDevice::Plane *plane, GfxDevice::FrameBuffer *fb) {
+		if (!fb || !fb->getBufferObject())
+			return;
+		LilPlane *lil_plane = plane->_lil;
+		if (!lil_plane->update_surface(
+		        gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
+		    ))
+			lil_panic("primary plane update failed");
+	};
+	// The planes whose surface the CRTCs below set up.
+	std::unordered_set<GfxDevice::Plane *> updated_planes;
+
+	// Disable every CRTC whose mode changes first, so that the CRTCs being enabled find the pipes
+	// and PLLs that the others give up.
 	for (auto [id, crtc_state] : state->crtc_states()) {
 		auto crtc = std::static_pointer_cast<GfxDevice::Crtc>(crtc_state->crtc().lock());
-		auto plane = static_cast<GfxDevice::Plane *>(crtc->primaryPlane());
+		if (!crtc || !(crtc_state->modeChanged || crtc_state->activeChanged))
+			continue;
 
+		crtc->_lil->shutdown(gpu, crtc->_lil);
+	}
+
+	for (auto [id, crtc_state] : state->crtc_states()) {
+		auto crtc = std::static_pointer_cast<GfxDevice::Crtc>(crtc_state->crtc().lock());
 		if (!crtc)
 			continue;
 
+		auto plane = static_cast<GfxDevice::Plane *>(crtc->primaryPlane());
 		LilCrtc *lil_crtc = crtc->_lil;
 		LilConnector *con = lil_crtc->connector;
 		LilPlane *lil_plane = plane->_lil;
@@ -337,71 +433,66 @@ async::detached GfxDevice::Configuration::_doCommit(std::unique_ptr<drm_core::At
 		auto drm_mode = new_mode
 		                    ? reinterpret_cast<const struct drm_mode_modeinfo *>(new_mode->data())
 		                    : nullptr;
-		// TODO: fail validation if this happens
+		// capture() rejects an active CRTC without a mode, and the other way around.
 		assert(bool(drm_mode) == crtc_state->active);
 
-		if (crtc_state->modeChanged || crtc_state->activeChanged) {
-			struct Mode {
-				size_t width, height, pitch;
-				uint8_t bpp;
-			};
-
-			LilConnectorInfo info = {};
-			int selected_mode = -1;
-
-			if (!con->is_connected || !con->is_connected(_device->_gpu, con)) {
-				if constexpr (logLilVerbose)
-					printf("gfx/intel-lil: Connector ID %u is disconnected!\n", con->id);
+		if ((crtc_state->modeChanged || crtc_state->activeChanged) && crtc_state->active) {
+			if (!con->is_connected(gpu, con) || !con->get_connector_info) {
+				std::println("gfx/intel-lil: Connector ID {} was disconnected", con->id);
 				continue;
 			}
 
-			if (!con->get_connector_info) {
-				if constexpr (logLilVerbose)
-					printf("gfx/intel-lil: Connector ID %u can't read connector info!\n", con->id);
+			// lil's mode carries more than the timings in the DRM mode, such as sync polarities.
+			auto info = con->get_connector_info(gpu, con);
+			auto modes = std::span{info.modes, info.num_modes};
+			auto mode =
+			    std::ranges::find_if(modes, [&](const LilModeInfo &m) { return m == *drm_mode; });
+			if (mode == modes.end()) {
+				std::println(
+				    "gfx/intel-lil: Connector ID {} no longer supports {}x{} at {} kHz",
+				    con->id,
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    drm_mode->clock
+				);
+				lil_free(info.modes);
 				continue;
 			}
+			lil_crtc->current_mode = *mode;
+			lil_free(info.modes);
 
-			if (drm_mode) {
-				info = con->get_connector_info(_device->_gpu, con);
-
-				for (size_t j = 0; j < 4; j++) {
-					if (*drm_mode == info.modes[j]) {
-						selected_mode = j;
-						break;
-					}
-				}
-			}
-
-			if (selected_mode != -1 && crtc_state->active) {
-				con->crtc->current_mode = info.modes[selected_mode];
-				lil_crtc->shutdown(_device->_gpu, lil_crtc);
-
-				lil_plane->enabled = true;
+			lil_plane->enabled = true;
+			if (fb)
 				lil_plane->pixel_format = fb->format();
 
-				lil_crtc->commit_modeset(_device->_gpu, lil_crtc);
-
-				if constexpr (logLilVerbose)
-					printf(
-					    "gfx/intel-lil: mode %ux%u has been set on CRTC %u\n",
-					    info.modes[selected_mode].hactive,
-					    info.modes[selected_mode].vactive,
-					    crtc->id()
-					);
-			} else if (!crtc_state->active) {
-				lil_crtc->shutdown(_device->_gpu, lil_crtc);
-			} else {
-				lil_panic("no appropriate mode found");
+			auto err = lil_crtc->commit_modeset(gpu, lil_crtc);
+			if (err != LIL_SUCCESS) {
+				std::println(
+				    "gfx/intel-lil: modeset on CRTC {} failed: {}", crtc->id(), lilErrorName(err)
+				);
+				lil_plane->enabled = false;
+				continue;
 			}
+
+			if constexpr (logLilVerbose)
+				printf(
+				    "gfx/intel-lil: mode %ux%u has been set on CRTC %u\n",
+				    drm_mode->hdisplay,
+				    drm_mode->vdisplay,
+				    crtc->id()
+				);
 		}
 
-		if (fb && fb->getBufferObject()) {
-			if (!lil_plane->update_surface(
-			        _device->_gpu, lil_plane, fb->getBufferObject()->getAddress(), fb->getPitch()
-			    )) {
-				lil_panic("primary plane update failed");
-			}
-		}
+		update_surface(plane, fb);
+		updated_planes.insert(plane);
+	}
+
+	// Page flips only change the state of a plane, not that of its CRTC.
+	for (auto [id, plane_state] : state->plane_states()) {
+		auto plane = std::static_pointer_cast<GfxDevice::Plane>(plane_state->plane);
+		if (updated_planes.contains(plane.get()))
+			continue;
+		update_surface(plane.get(), static_cast<GfxDevice::FrameBuffer *>(plane_state->fb.get()));
 	}
 
 	for (auto [_, plane_state] : state->plane_states()) {
@@ -432,7 +523,54 @@ drm_core::Plane *GfxDevice::Crtc::primaryPlane() { return _primaryPlane; }
 
 GfxDevice::Connector::Connector(GfxDevice *device, LilConnector *lil)
 : drm_core::Connector{device, device->allocator.allocate()},
-  _lil{lil} {}
+  _lil{lil},
+  _device{device} {}
+
+void GfxDevice::Connector::refresh() {
+	auto gpu = _device->_gpu;
+	bool connected = _lil->is_connected(gpu, _lil);
+
+	std::vector<drm_mode_modeinfo> modes;
+	uint32_t width_mm = 0;
+	uint32_t height_mm = 0;
+	if (connected && _lil->get_connector_info) {
+		auto info = _lil->get_connector_info(gpu, _lil);
+		for (auto &mode : std::span{info.modes, info.num_modes}) {
+			if (!mode.hactive || !mode.vactive || !mode.clock)
+				continue;
+
+			if constexpr (logLilVerbose)
+				printf("\tmode %dx%d clock %u\n", mode.hactive, mode.vactive, mode.clock);
+
+			auto drm_mode = toDrmMode(mode);
+			// lil lists the preferred mode first.
+			if (modes.empty()) {
+				drm_mode.type |= DRM_MODE_TYPE_PREFERRED;
+				width_mm = mode.horizontalMm;
+				height_mm = mode.verticalMm;
+			}
+			modes.push_back(drm_mode);
+		}
+		lil_free(info.modes);
+	}
+
+	setModeList(std::move(modes));
+	setupPhysicalDimensions(width_mm, height_mm);
+	setCurrentStatus(connected ? connectorConnected : connectorDisconnected);
+}
+
+async::result<void> GfxDevice::Connector::probe() {
+	refresh();
+	co_return;
+}
+
+GfxDevice::Connector *GfxDevice::connectorOf(LilCrtc *crtc) {
+	for (auto &con : connectors_) {
+		if (con->_lil == crtc->connector)
+			return con.get();
+	}
+	return nullptr;
+}
 
 GfxDevice::Plane::Plane(GfxDevice *device, PlaneType type, LilPlane *lil)
 : drm_core::Plane{device, device->allocator.allocate(), type},
@@ -489,6 +627,17 @@ GfxDevice::BufferObject::BufferObject(
   allocationHandle_{std::move(allocationHandle)},
   apertureHandle_{std::move(apertureHandle)} {
 	_size = (_size + (kHelPageSize - 1)) & ~(kHelPageSize - 1);
+}
+
+GfxDevice::BufferObject::~BufferObject() {
+	// The GTT entries point to the scratch page again before the pages and the range are reused.
+	auto gpu = _device->_gpu;
+	for (size_t page = 0; page < _size; page += 0x1000)
+		gpu->vmem_map(gpu, _device->gttScratchPhys_, _gpuAddr + page);
+
+	_device->_vramAllocator.free(_gpuAddr, _size);
+	if (getMapping() != static_cast<uint64_t>(-1))
+		_device->uninstallMapping(this);
 }
 
 GpuAddr GfxDevice::BufferObject::getAddress() { return _gpuAddr; }
