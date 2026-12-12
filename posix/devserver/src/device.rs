@@ -335,6 +335,7 @@ pub struct Device {
     driver: Mutex<Option<String>>,
 }
 
+#[allow(dead_code)]
 impl Device {
     pub fn dir(&self) -> &Arc<SysfsNode> {
         &self.dir
