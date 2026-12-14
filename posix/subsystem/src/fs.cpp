@@ -1,12 +1,42 @@
+#include <algorithm>
+#include <mutex>
 
 #include <linux/magic.h>
 #include <string.h>
 #include <sys/sysmacros.h>
 #include <sys/stat.h>
-#include <mutex>
+#include <unistd.h>
 
 #include "fs.hpp"
 #include "process.hpp"
+
+Error checkAccess(const FileAccessCredentials &credentials, const FileStats &stats,
+		VfsType type, int requested) {
+	assert(!(requested & ~(R_OK | W_OK | X_OK)));
+	static_assert(R_OK == S_IROTH && W_OK == S_IWOTH && X_OK == S_IXOTH);
+
+	if(credentials.uid == 0) {
+		// Root can search any directory, but executing a non-directory requires an execute bit.
+		if((requested & X_OK) && type != VfsType::directory
+				&& !(stats.mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
+			return Error::accessDenied;
+		return Error::success;
+	}
+
+	// Shift the selected class into the low bits so it can be compared with the access mask.
+	auto permissions = stats.mode;
+	if(credentials.uid == static_cast<uid_t>(stats.uid)) {
+		permissions >>= 6;
+	} else if(auto gid = static_cast<gid_t>(stats.gid); credentials.gid == gid
+			|| std::ranges::find(credentials.supplementaryGroups, gid)
+					!= credentials.supplementaryGroups.end()) {
+		permissions >>= 3;
+	}
+
+	if((permissions & requested) == static_cast<uint32_t>(requested))
+		return Error::success;
+	return Error::accessDenied;
+}
 
 CreationOwnership creationOwnership(Process *creator, const FileStats *parent) {
 	CreationOwnership ownership{0, 0, false};

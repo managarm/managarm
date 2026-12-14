@@ -40,6 +40,19 @@ struct FileStats {
 	uint64_t ctimeSecs, ctimeNanos;
 };
 
+struct FileAccessCredentials {
+	uid_t uid;
+	gid_t gid;
+	std::vector<gid_t> supplementaryGroups;
+};
+
+// Requires every requested bit (R_OK, W_OK, X_OK) in the first matching class:
+// owner by UID, group by primary or supplementary GID, then other.
+// UID 0 bypasses mode bits, except that X_OK on a non-directory requires at least
+// one execute bit. X_OK on a directory means search. An empty mask always succeeds.
+Error checkAccess(const FileAccessCredentials &credentials, const FileStats &stats,
+		VfsType type, int requested);
+
 struct CreationOwnership {
 	uid_t uid;
 	gid_t gid;
