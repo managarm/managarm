@@ -41,7 +41,8 @@ enum Errors {
 	BUSY = 38,
 	NO_MEMORY = 39,
 	READONLY_FILESYSTEM = 40,
-	CANCELED = 41
+	CANCELED = 41,
+	SYMBOLIC_LINK_LOOP = 42
 }
 
 consts FileType int64 {
