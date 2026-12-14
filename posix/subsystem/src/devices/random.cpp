@@ -79,7 +79,7 @@ public:
 
 struct RandomDevice final : UnixDevice {
 	RandomDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0666) {
 		assignId({1, 8});
 	}
 

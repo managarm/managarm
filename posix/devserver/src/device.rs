@@ -153,6 +153,8 @@ pub struct DevNode {
     pub node_type: NodeType,
     pub major: i32,
     pub minor: i32,
+    /// Permissions passed to POSIX when installing a managed node.
+    pub default_mode: u32,
 }
 
 /// Specifies the device node of a device:
@@ -880,8 +882,13 @@ impl Model {
             NodeType::Char => proto::NodeType::CharDevice,
             NodeType::Block => proto::NodeType::BlockDevice,
         };
-        let req =
-            proto::InstallNodeRequest::new(node_type, node.major, node.minor, node.path.clone());
+        let req = proto::InstallNodeRequest::new(
+            node_type,
+            node.major,
+            node.minor,
+            node.default_mode,
+            node.path.clone(),
+        );
         self.events_request_with_lane(&req, lane).await
     }
 

@@ -357,7 +357,7 @@ PtsSuperblock ptsSuperblock{};
 
 struct MasterDevice final : UnixDevice {
 	MasterDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0666) {
 		assignId({5, 2});
 	}
 
@@ -676,8 +676,7 @@ public:
 	}
 
 	async::result<frg::expected<Error, FileStats>> getStats() override {
-		std::cout << "\e[31mposix: Fix pts RootNode::getStats()\e[39m" << std::endl;
-		co_return FileStats{};
+		co_return FileStats{.inodeNumber = 1, .numLinks = 2, .mode = 0755};
 	}
 
 	async::result<frg::expected<Error, smarter::shared_ptr<FsLink, LinkRc>>>
@@ -1201,7 +1200,7 @@ void MasterFile::handleClose() {
 //-----------------------------------------------------------------------------
 
 SlaveDevice::SlaveDevice(std::shared_ptr<Channel> channel)
-: UnixDevice(VfsType::charDevice), _channel{std::move(channel)} {
+: UnixDevice(VfsType::charDevice, 0600), _channel{std::move(channel)} {
 	assignId({136, _channel->ptsIndex});
 }
 

@@ -58,7 +58,7 @@ void UnixDeviceRegistry::install(std::shared_ptr<UnixDevice> device) {
 	if(node_path.empty())
 		return;
 	auto result = tmp_fs::createDevtmpfsNode(getDevtmpfs().get(), node_path,
-			device->type(), device->getId());
+			device->type(), device->getId(), device->defaultMode());
 	if(!result)
 		std::cout << "posix: Failed to create device node /dev/" << node_path
 				<< ": " << result.error() << std::endl;

@@ -173,7 +173,7 @@ public:
 
 struct KmsgDevice final : UnixDevice {
 	KmsgDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0600) {
 		assignId({1, 11});
 	}
 

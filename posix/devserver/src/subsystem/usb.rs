@@ -129,6 +129,7 @@ fn devnode(bus: u32, devnum: u32) -> DevNodeSpec {
         node_type: NodeType::Char,
         major: USB_MAJOR,
         minor: ((bus - 1) * 128 + devnum - 1) as i32,
+        default_mode: 0o600,
     })
 }
 

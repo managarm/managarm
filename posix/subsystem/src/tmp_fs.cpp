@@ -420,7 +420,7 @@ public:
 
 	std::expected<smarter::shared_ptr<Link, LinkRc>, Error>
 	createDevice(FsLink *parent, std::string name, VfsType type, DeviceId id,
-			mode_t mode = 0, uid_t uid = 0, gid_t gid = 0);
+			mode_t mode, uid_t uid, gid_t gid);
 
 private:
 	using EntrySet = std::set<smarter::shared_ptr<Link, LinkRc>, LinkCompare>;
@@ -1454,14 +1454,14 @@ async::result<frg::expected<Error, smarter::shared_ptr<FsLink, LinkRc>>> Directo
 } // anonymous namespace
 
 std::expected<void, Error>
-createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id) {
+createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id, mode_t mode) {
 	auto dirLink = root->sharedFromThis();
 	size_t k = 0;
 	while(true) {
 		auto dir = static_cast<DirectoryNode *>(dirLink->getTarget().get());
 		size_t s = path.find('/', k);
 		if(s == std::string_view::npos) {
-			auto result = dir->createDevice(dirLink.get(), std::string{path.substr(k)}, type, id);
+			auto result = dir->createDevice(dirLink.get(), std::string{path.substr(k)}, type, id, mode, 0, 0);
 			if(!result)
 				return std::unexpected{result.error()};
 			return {};

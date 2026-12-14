@@ -94,6 +94,7 @@ async fn install_card(
             node_type: NodeType::Char,
             major: SOUND_MAJOR,
             minor,
+            default_mode: 0o600,
         },
         lane,
     ));
@@ -154,6 +155,7 @@ async fn install_pcm(
             node_type: NodeType::Char,
             major: SOUND_MAJOR,
             minor,
+            default_mode: 0o600,
         },
         lane,
     ));

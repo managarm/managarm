@@ -27,6 +27,7 @@ async fn install_entity(
                 node_type: NodeType::Char,
                 major: MISC_MAJOR,
                 minor: KVM_MINOR,
+                default_mode: 0o600,
             },
             lane,
         ))

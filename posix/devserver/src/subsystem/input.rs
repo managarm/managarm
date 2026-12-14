@@ -140,6 +140,7 @@ async fn install_entity(
             major: INPUT_MAJOR,
             // evdev devices start at minor 64.
             minor: 64 + index,
+            default_mode: 0o600,
         },
         lane.clone(),
     ))

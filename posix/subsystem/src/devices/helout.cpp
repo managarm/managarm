@@ -50,7 +50,7 @@ public:
 
 struct HeloutDevice final : UnixDevice {
 	HeloutDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0600) {
 		assignId({1, 255}); // This minor is not used by Linux.
 	}
 
