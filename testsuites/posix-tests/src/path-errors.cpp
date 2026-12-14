@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
@@ -19,14 +20,15 @@
 namespace {
 
 std::string make_scratch() {
+	std::string path = "/tmp/posix-tests-patherr-XXXXXX";
 #if defined(__managarm__)
-	std::string tmpl = "/posix-tests-patherr-XXXXXX";
-#else
-	std::string tmpl = "/tmp/posix-tests-patherr-XXXXXX";
+	if(geteuid() == 0)
+		path = "/posix-tests-patherr-XXXXXX";
 #endif
-	std::string path(tmpl);
-	if(!mkdtemp(path.data()))
-		assert(!"mkdtemp() failed");
+	if(!mkdtemp(path.data())) {
+		perror(path.c_str());
+		std::abort();
+	}
 	return path;
 }
 

@@ -511,6 +511,7 @@ public:
 	pwrite(Process *, int64_t offset, const void *buffer, size_t length) override;
 
 	async::result<frg::expected<protocols::fs::Error>> truncate(size_t size) override;
+	async::result<frg::expected<protocols::fs::Error>> truncateOnOpen() override;
 
 	async::result<frg::expected<protocols::fs::Error>> allocate(int64_t offset, size_t size) override;
 
@@ -523,6 +524,8 @@ public:
 	}
 
 private:
+	async::result<frg::expected<protocols::fs::Error>> resize(size_t size);
+
 	helix::UniqueLane _passthrough;
 	async::cancellation_event _cancelServe;
 	SemanticFlags flags_;
@@ -968,11 +971,17 @@ MemoryFile::pwrite(Process *, int64_t offset, const void *buffer, size_t length)
 
 async::result<frg::expected<protocols::fs::Error>>
 MemoryFile::truncate(size_t size) {
-	auto node = static_cast<MemoryNode *>(associatedLink()->getTarget().get());
-
 	if(!(flags_ & semanticWrite))
 		co_return protocols::fs::Error::illegalArguments;
+	co_return co_await resize(size);
+}
 
+async::result<frg::expected<protocols::fs::Error>> MemoryFile::truncateOnOpen() {
+	return resize(0);
+}
+
+async::result<frg::expected<protocols::fs::Error>> MemoryFile::resize(size_t size) {
+	auto node = static_cast<MemoryNode *>(associatedLink()->getTarget().get());
 	co_await node->_dataMutex.async_lock();
 	frg::unique_lock data_lock{frg::adopt_lock, node->_dataMutex};
 

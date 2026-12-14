@@ -301,6 +301,8 @@ async::result<void> populateRootView() {
 }
 
 #include <algorithm>
+#include <array>
+#include <unistd.h>
 
 struct Path {
 	static Path decompose(std::string string) {
@@ -359,12 +361,81 @@ private:
 	std::vector<std::string> _components;
 };
 
-void PathResolver::setup(ViewPath root, ViewPath workdir, std::string string, Process *process) {
+async::result<std::vector<frg::unique_lock<async::mutex>>> lockInodes(FsNode &first,
+		FsNode *second, FsNode *third, FsNode *fourth) {
+	std::array nodes{&first, second, third, fourth};
+	// Every VFS operation that takes multiple FsNode locks uses this order.
+	std::ranges::sort(nodes, std::less<FsNode *>{});
+	auto unique = std::ranges::unique(nodes);
+	std::vector<frg::unique_lock<async::mutex>> locks;
+	locks.reserve(unique.begin() - nodes.begin());
+	for(auto it = nodes.begin(); it != unique.begin(); ++it) {
+		if(auto node = *it) {
+			co_await node->inodeMutex.async_lock();
+			locks.emplace_back(frg::adopt_lock, node->inodeMutex);
+		}
+	}
+	co_return locks;
+}
+
+async::result<Error> checkNodeAccess(const FileAccessCredentials &credentials,
+		FsNode &node, int requested) {
+	if(!requested)
+		co_return Error::success;
+	if(credentials.uid == 0 && (!(requested & X_OK) || node.getType() == VfsType::directory))
+		co_return Error::success;
+	auto stats = co_await node.getPermissions();
+	if(!stats)
+		co_return stats.error();
+	co_return checkAccess(credentials, stats.value(), node.getType(), requested);
+}
+
+async::result<Error> checkDirectoryMutation(const FileAccessCredentials &credentials,
+		FsNode &directory, FsNode *victim) {
+	if(directory.getType() != VfsType::directory)
+		co_return Error::notDirectory;
+	if(credentials.uid == 0)
+		co_return Error::success;
+	auto stats = co_await directory.getPermissions();
+	if(!stats)
+		co_return stats.error();
+	auto access = checkAccess(credentials, stats.value(), VfsType::directory, W_OK | X_OK);
+	if(access != Error::success)
+		co_return access;
+	if(!victim || !(stats.value().mode & S_ISVTX)
+			|| credentials.uid == static_cast<uid_t>(stats.value().uid))
+		co_return Error::success;
+
+	auto victimStats = co_await victim->getPermissions();
+	if(!victimStats)
+		co_return victimStats.error();
+	if(credentials.uid == static_cast<uid_t>(victimStats.value().uid))
+		co_return Error::success;
+	co_return Error::insufficientPermissions;
+}
+
+async::result<Error> PathResolver::checkSearch() {
+	auto directory = _currentPath.second->getTarget();
+	if(directory->getType() != VfsType::directory)
+		co_return Error::notDirectory;
+	if(!_credentials || _credentials->uid == 0)
+		co_return Error::success;
+	co_return co_await checkNodeAccess(*_credentials, *directory, X_OK);
+}
+
+void PathResolver::setup(ViewPath root, ViewPath workdir, std::string string, Process *process,
+		std::optional<FileAccessCredentials> credentials) {
+	_leafParent = nullptr;
+	_leafName.clear();
 	_rootPath = std::move(root);
 	_process = process;
+	_credentials = std::move(credentials);
+	if(!_credentials && process)
+		_credentials = process->threadGroup()->effectiveFileCredentials();
 
 	auto path = Path::decompose(std::move(string));
 	_components = std::deque<std::string>(path.begin(), path.end());
+	_followedSymlinks = 0;
 	_relative = path.isRelative();
 	_trailingSlash = path.trailingSlash();
 	if(path.isRelative()) {
@@ -372,6 +443,12 @@ void PathResolver::setup(ViewPath root, ViewPath workdir, std::string string, Pr
 	}else{
 		_currentPath = _rootPath;
 	}
+}
+
+std::pair<smarter::shared_ptr<FsLink, LinkRc>, std::string> PathResolver::leafLocation() const {
+	if(_leafParent)
+		return {_leafParent, _leafName};
+	return _currentPath.second->getParentAndName();
 }
 
 async::result<frg::expected<protocols::fs::Error, void>> PathResolver::resolve(ResolveFlags flags) {
@@ -420,6 +497,10 @@ async::result<frg::expected<protocols::fs::Error, void>> PathResolver::resolve(R
 		if (name.length() > NAME_MAX)
 			co_return protocols::fs::Error::nameTooLong;
 
+		auto search = co_await checkSearch();
+		if(search != Error::success)
+			co_return search | protocols::fs::toFsProtoError;
+
 		// Resolve the link into the directory.
 		assert(!name.empty()); // This is ensured by the path decomposition algorithm.
 		if(name == ".") {
@@ -445,149 +526,109 @@ async::result<frg::expected<protocols::fs::Error, void>> PathResolver::resolve(R
 				_currentPath = ViewPath{_currentPath.first, std::move(parentLink)};
 			}
 		}else{
-			if (_currentPath.second->getTarget()->hasTraverseLinks()) {
-				_components.push_front(name);
-				std::string end;
+			auto directory = _currentPath.second->getTarget();
+			auto batchEnd = _components.begin();
+			auto credentials = _credentials && _credentials->uid != 0 ? &*_credentials : nullptr;
+			if(directory->hasTraverseLinks() && (!credentials || directory->hasPermissionAwareTraversal())) {
+				auto end = _components.end();
+				// Prefix resolution and creation need the final name in the VFS.
+				if((flags & (resolvePrefix | resolveAllowMissing | resolveTrackLeaf)) && !_components.empty())
+					--end;
+				batchEnd = std::find_if(_components.begin(), end, [](const auto &component) {
+					return component == "." || component == ".." || component.length() > NAME_MAX;
+				});
+			}
 
-				if (flags & resolvePrefix) {
-					end = _components.back();
-					_components.pop_back();
-				}
-
-				auto result = co_await _currentPath.second->getTarget()->traverseLinks(_currentPath.second.get(), _components);
-
-				if (!result) {
-					_currentPath = ViewPath{_currentPath.first, nullptr};
-					if(result.error() == Error::illegalOperationTarget) {
-						std::cout << "\e[33mposix: Illegal operation target in PathResolver::resolve\e[39m" << std::endl;
+			smarter::shared_ptr<FsLink, LinkRc> child;
+			if(batchEnd != _components.begin()) {
+				std::deque<std::string> batch(_components.begin(), batchEnd);
+				batch.push_front(std::move(name));
+				auto result = co_await directory->traverseLinks(_currentPath.second.get(), std::move(batch), credentials);
+				if(!result) {
+					_currentPath.second = nullptr;
+					if(result.error() == Error::illegalOperationTarget)
 						co_return protocols::fs::Error::fileNotFound;
-					}
 					co_return result.error() | protocols::fs::toFsProtoError;
 				}
-
-				auto [child, nLinks] = result.value();
-
-				if (flags & resolvePrefix) {
-					_components.push_back(end);
-				}
-
-				assert(nLinks <= _components.size());
-
-				while (nLinks--)
-					_components.pop_front();
-
-				if(!child) {
-					_currentPath = ViewPath{_currentPath.first, nullptr};
+				auto [link, consumed] = std::move(result.value());
+				if(!link) {
+					_currentPath.second = nullptr;
 					co_return protocols::fs::Error::fileNotFound;
 				}
-
-				// Next, we might need to traverse mount boundaries.
-				ViewPath next;
-				if(auto mount = _currentPath.first->getMount(child); mount) {
-					if(debugResolve)
-						std::cout << "posix " << sn << ":     VFS path is a mount point" << std::endl;
-					next = ViewPath{mount, mount->getOrigin()};
-				}else{
-					next = ViewPath{_currentPath.first, std::move(child)};
-				}
-
-				// Finally, we might need to follow symlinks.
-				if(next.second->getTarget()->getType() == VfsType::symlink
-						&& !(_components.empty() && (flags & resolveDontFollow))) {
-					auto symlinkResult = co_await next.second->getTarget()->readSymlink(next.second.get(), _process);
-					if(auto error = std::get_if<Error>(&symlinkResult); error) {
-						_currentPath = ViewPath{_currentPath.first, nullptr};
-						if(*error == Error::illegalOperationTarget) {
-							std::cout << "\e[33mposix: Illegal operation target in PathResolver::resolve\e[39m" << std::endl;
-							co_return protocols::fs::Error::fileNotFound;
-						}
-						// Like Linux, links of processes that are gone resolve to ENOENT.
-						if(*error == Error::noSuchProcess)
-							co_return protocols::fs::Error::fileNotFound;
-						co_return *error | protocols::fs::toFsProtoError;
+				assert(consumed && consumed - 1 <= _components.size());
+				_components.erase(_components.begin(), _components.begin() + (consumed - 1));
+				// A relative symlink is resolved from its own parent.
+				if(consumed > 1)
+					_currentPath.second = link->getParent();
+				child = std::move(link);
+			}else{
+				auto result = co_await directory->getLink(_currentPath.second.get(), name);
+				if(!result && result.error() != Error::noSuchFile
+						&& result.error() != Error::illegalOperationTarget)
+					co_return result.error() | protocols::fs::toFsProtoError;
+				child = result ? std::move(result.value()) : nullptr;
+				if(!child) {
+					if((flags & resolveAllowMissing) && _components.empty() && !_trailingSlash
+							&& (result || result.error() == Error::noSuchFile)) {
+						_components.push_front(std::move(name));
+						co_return {};
 					}
-					auto link = Path::decompose(std::get<std::string>(symlinkResult));
-
-					if(debugResolve) {
-						std::cout << "posix " << sn << ":     Link target is a symlink to '"
-								<< (link.isRelative() ? "" : "/");
-						for(auto it = link.begin(); it != link.end(); ++it) {
-							if(it != link.begin())
-								std::cout << "/";
-							std::cout << *it;
-						}
-						std::cout << "'" << std::endl;
-					}
-
-					if(!link.isRelative())
-						_currentPath = _rootPath;
-					else
-						_currentPath = ViewPath{_currentPath.first, next.second->getParent()};
-					_components.insert(_components.begin(), link.begin(), link.end());
-				}else{
-					_currentPath = std::move(next);
+					_currentPath.second = nullptr;
+					co_return protocols::fs::Error::fileNotFound;
 				}
-			} else {
-				auto childResult = co_await _currentPath.second->getTarget()->getLink(_currentPath.second.get(), std::move(name));
-				if(!childResult) {
+			}
+
+			// Next, we might need to traverse mount boundaries.
+			ViewPath next;
+			if(auto mount = _currentPath.first->getMount(child); mount) {
+				if(debugResolve)
+					std::cout << "posix " << sn << ":     VFS path is a mount point" << std::endl;
+				next = ViewPath{mount, mount->getOrigin()};
+			}else{
+				next = ViewPath{_currentPath.first, std::move(child)};
+			}
+
+			// Finally, we might need to follow symlinks.
+			if(next.second->getTarget()->getType() == VfsType::symlink
+					&& !(_components.empty() && (flags & resolveDontFollow))) {
+				if(++_followedSymlinks > 40)
+					co_return protocols::fs::Error::symlinkLoop;
+				auto symlinkResult = co_await next.second->getTarget()->readSymlink(next.second.get(), _process);
+				if(auto error = std::get_if<Error>(&symlinkResult); error) {
 					_currentPath = ViewPath{_currentPath.first, nullptr};
-					if(childResult.error() == Error::illegalOperationTarget) {
+					if(*error == Error::illegalOperationTarget) {
 						std::cout << "\e[33mposix: Illegal operation target in PathResolver::resolve\e[39m" << std::endl;
 						co_return protocols::fs::Error::fileNotFound;
 					}
-					co_return childResult.error() | protocols::fs::toFsProtoError;
+					// Like Linux, links of processes that are gone resolve to ENOENT.
+					if(*error == Error::noSuchProcess)
+						co_return protocols::fs::Error::fileNotFound;
+					co_return *error | protocols::fs::toFsProtoError;
 				}
-				auto child = childResult.value();
+				auto link = Path::decompose(std::get<std::string>(symlinkResult));
+				if(_components.empty() && link.trailingSlash())
+					_trailingSlash = true;
 
-				if(!child) {
-					_currentPath = ViewPath{_currentPath.first, nullptr};
-					co_return protocols::fs::Error::fileNotFound;
-				}
-
-				// Next, we might need to traverse mount boundaries.
-				ViewPath next;
-				if(auto mount = _currentPath.first->getMount(child); mount) {
-					if(debugResolve)
-						std::cout << "posix " << sn << ":     VFS path is a mount point" << std::endl;
-					next = ViewPath{mount, mount->getOrigin()};
-				}else{
-					next = ViewPath{_currentPath.first, std::move(child)};
-				}
-
-				// Finally, we might need to follow symlinks.
-				if(next.second->getTarget()->getType() == VfsType::symlink
-						&& !(_components.empty() && (flags & resolveDontFollow))) {
-					auto symlinkResult = co_await next.second->getTarget()->readSymlink(next.second.get(), _process);
-					if(auto error = std::get_if<Error>(&symlinkResult); error) {
-						_currentPath = ViewPath{_currentPath.first, nullptr};
-						if(*error == Error::illegalOperationTarget) {
-							std::cout << "\e[33mposix: Illegal operation target in PathResolver::resolve\e[39m" << std::endl;
-							co_return protocols::fs::Error::fileNotFound;
-						}
-						// Like Linux, links of processes that are gone resolve to ENOENT.
-						if(*error == Error::noSuchProcess)
-							co_return protocols::fs::Error::fileNotFound;
-						co_return *error | protocols::fs::toFsProtoError;
+				if(debugResolve) {
+					std::cout << "posix " << sn << ":     Link target is a symlink to '"
+							<< (link.isRelative() ? "" : "/");
+					for(auto it = link.begin(); it != link.end(); ++it) {
+						if(it != link.begin())
+							std::cout << "/";
+						std::cout << *it;
 					}
-					auto link = Path::decompose(std::get<std::string>(symlinkResult));
-
-					if(debugResolve) {
-						std::cout << "posix " << sn << ":     Link target is a symlink to '"
-								<< (link.isRelative() ? "" : "/");
-						for(auto it = link.begin(); it != link.end(); ++it) {
-							if(it != link.begin())
-								std::cout << "/";
-							std::cout << *it;
-						}
-						std::cout << "'" << std::endl;
-					}
-
-					if(!link.isRelative())
-						_currentPath = _rootPath;
-					_components.insert(_components.begin(), link.begin(), link.end());
-				}else{
-					_currentPath = std::move(next);
+					std::cout << "'" << std::endl;
 				}
+
+				if(!link.isRelative())
+					_currentPath = _rootPath;
+				_components.insert(_components.begin(), link.begin(), link.end());
+			}else{
+				if((flags & resolveTrackLeaf) && _components.empty() && next.first == _currentPath.first) {
+					_leafParent = _currentPath.second;
+					_leafName = std::move(name);
+				}
+				_currentPath = std::move(next);
 			}
 		}
 	}
@@ -600,6 +641,10 @@ async::result<frg::expected<protocols::fs::Error, void>> PathResolver::resolve(R
 
 		if (_components.front().length() > NAME_MAX)
 			co_return protocols::fs::Error::nameTooLong;
+
+		auto search = co_await checkSearch();
+		if(search != Error::success)
+			co_return search | protocols::fs::toFsProtoError;
 
 		if (_components.front() == ".")
 			_components.pop_front();

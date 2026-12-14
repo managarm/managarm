@@ -470,11 +470,15 @@ async::result<frg::expected<Error, FileStats>> RegularNode::getStats() {
 }
 
 async::result<Error> RegularNode::chmodForCaller(Process &process, int mode) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
 	co_return changeMode(process, owner_, mode_, mode);
 }
 
 async::result<std::expected<void, Error>>
 RegularNode::chownForCaller(Process &process, std::optional<uid_t> uid, std::optional<gid_t> gid) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
 	co_return changeOwner(process, owner_, uid, gid);
 }
 
@@ -623,12 +627,16 @@ async::result<frg::expected<Error, FileStats>> DirectoryNode::getStats() {
 }
 
 async::result<Error> DirectoryNode::chmodForCaller(Process &process, int mode) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
 	co_return changeMode(process, owner_, mode_, mode);
 }
 
 async::result<std::expected<void, Error>> DirectoryNode::chownForCaller(
     Process &process, std::optional<uid_t> uid, std::optional<gid_t> gid
 ) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
 	co_return changeOwner(process, owner_, uid, gid);
 }
 

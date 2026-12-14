@@ -89,7 +89,10 @@ consts MountCaps uint64 {
 	MC_CLIENT_EXCLUSIVE_NAMESPACE = 1,
 	// The server implements NodeTraverseLinksRequest, ObstructLinkRequest and UnobstructLinkRequest.
 	// Without it, the client resolves paths component by component.
-	MC_TRAVERSE_LINKS = 2
+	MC_TRAVERSE_LINKS = 2,
+	// Lookup replies include UID, GID, mode and sticky bits. Changes to these attributes
+	// originate from this client, except for clearing set-ID bits on regular files.
+	MC_LOOKUP_PERMISSIONS = 4
 }
 
 enum CntReqType {
@@ -326,6 +329,30 @@ tail:
 	int64[] ids;
 	// Serial of the directory that each entry of ids was resolved in.
 	uint64[] serials;
+}
+
+message NodeTraverseLinksWithPermissionsRequest 222 {
+head(128):
+tail:
+	string[] path_segments;
+}
+
+struct InodePermissions {
+	uint32 mode;
+	uint32 uid;
+	uint32 gid;
+}
+
+message NodeTraverseLinksWithPermissionsResponse 223 {
+head(128):
+	Errors error;
+	uint64 links_traversed;
+	FileType file_type;
+	uint64 serial;
+tail:
+	int64[] ids;
+	uint64[] serials;
+	InodePermissions[] permissions;
 }
 
 message RecvMsgRequest 6 {
@@ -578,6 +605,19 @@ head(128):
 	uint64 serial;
 }
 
+// Uses SvrResponse to include the final UID, GID and mode.
+message GetLinkOrCreateWithPermissionsRequest 224 {
+head(128):
+	int32 mode;
+	byte exclusive;
+	int64 uid;
+	int64 gid;
+	uint32 umask;
+tail:
+	string name;
+	uint32[] groups;
+}
+
 message MkdirRequest 33 {
 head(128):
 	int32 mode;
@@ -700,6 +740,13 @@ head(128):
 message ChownResponse 50 {
 head(128):
 	Errors error;
+}
+
+// Uses SvrResponse to include the final UID, GID and mode.
+message ChownWithPermissionsRequest 225 {
+head(128):
+	uint32 uid;
+	uint32 gid;
 }
 
 message MountRequest 51 {

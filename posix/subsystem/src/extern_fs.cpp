@@ -9,6 +9,7 @@
 
 #include <bragi/helpers-std.hpp>
 #include <frg/list.hpp>
+#include <frg/scope_exit.hpp>
 #include <frg/std_compat.hpp>
 #include <protocols/fs/client.hpp>
 #include "common.hpp"
@@ -21,6 +22,24 @@
 namespace extern_fs {
 
 namespace {
+
+struct LookupPermissions {
+	InodePermissions permissions;
+	uint64_t epoch;
+};
+
+template<typename Reply>
+InodePermissions replyPermissions(Reply &reply) {
+	return {static_cast<uint32_t>(reply.mode()),
+		static_cast<uid_t>(reply.uid()), static_cast<gid_t>(reply.gid())};
+}
+
+template<typename Reply>
+std::optional<LookupPermissions> lookupPermissions(Reply &reply, std::optional<uint64_t> epoch) {
+	if(!epoch)
+		return std::nullopt;
+	return LookupPermissions{replyPermissions(reply), *epoch};
+}
 
 struct Node;
 struct DirectoryNode;
@@ -180,9 +199,11 @@ struct Superblock final : FsSuperblock, LinkReclaimer {
 
 	smarter::shared_ptr<FsLink, LinkRc> internalizeRoot(uint64_t id, helix::UniqueLane lane);
 	smarter::shared_ptr<FsLink, LinkRc> internalizeStructural(FsLink *parent, std::string name,
-			uint64_t id, helix::UniqueLane lane);
-	smarter::shared_ptr<Node> internalizeDirectory(uint64_t id, helix::UniqueLane lane);
-	smarter::shared_ptr<Node> internalizePeripheralNode(int64_t type, int id, helix::UniqueLane lane);
+			uint64_t id, helix::UniqueLane lane, std::optional<LookupPermissions> permissions = std::nullopt);
+	smarter::shared_ptr<Node> internalizeDirectory(uint64_t id, helix::UniqueLane lane,
+			std::optional<LookupPermissions> permissions = std::nullopt);
+	smarter::shared_ptr<Node> internalizePeripheralNode(int64_t type, int id, helix::UniqueLane lane,
+			std::optional<LookupPermissions> permissions = std::nullopt);
 	smarter::shared_ptr<FsLink, LinkRc> internalizeLink(FsLink *parent, std::string name,
 			smarter::shared_ptr<Node> target);
 
@@ -198,6 +219,19 @@ struct Superblock final : FsSuperblock, LinkReclaimer {
 
 	bool traverseLinksSupported() {
 		return _mountCaps & managarm::fs::MountCaps::MC_TRAVERSE_LINKS;
+	}
+
+	bool lookupPermissionsSupported() const {
+		return _mountCaps & managarm::fs::MountCaps::MC_LOOKUP_PERMISSIONS;
+	}
+
+	std::optional<uint64_t> permissionSnapshot() {
+		if(!lookupPermissionsSupported())
+			return std::nullopt;
+		std::lock_guard lock{_mutex};
+		if(pendingPermissionChanges_)
+			return std::nullopt;
+		return permissionEpoch_;
 	}
 
 	// Reclaimer that keeps unreferenced links of this mount alive, or null without a name cache.
@@ -270,6 +304,11 @@ private:
 
 	std::shared_ptr<UnixDevice> device_;
 	std::string fsType_;
+	// Protected by _mutex. Fences lookup replies against in-flight permission changes.
+	uint64_t permissionEpoch_ = 0;
+	size_t pendingPermissionChanges_ = 0;
+	friend struct Node;
+
 	unsigned int deviceMinor_ = 0;
 };
 
@@ -346,7 +385,61 @@ struct Node : FsNode {
 		co_return stats;
 	}
 
+	async::result<frg::expected<Error, InodePermissions>> getPermissions() override {
+		if(!_sb->lookupPermissionsSupported())
+			co_return co_await FsNode::getPermissions();
+
+		std::optional<uint64_t> epoch;
+		{
+			std::lock_guard lock{_sb->mutex()};
+			if(cachedPermissions_)
+				co_return *cachedPermissions_;
+			if(!_sb->pendingPermissionChanges_)
+				epoch = _sb->permissionEpoch_;
+		}
+
+		auto result = co_await FsNode::getPermissions();
+		if(result && epoch) {
+			std::lock_guard lock{_sb->mutex()};
+			seedPermissions(LookupPermissions{result.value(), *epoch});
+		}
+		co_return result;
+	}
+
+private:
+	// The caller holds the superblock mutex across checking the epoch and populating the cache.
+	void seedPermissions(const std::optional<LookupPermissions> &permissions) {
+		if(!cachedPermissions_ && permissions && !_sb->pendingPermissionChanges_
+				&& permissions->epoch == _sb->permissionEpoch_)
+			cachedPermissions_ = permissions->permissions;
+	}
+
+	template<typename Reply>
+	void updatePermissions(Reply &reply) {
+		std::lock_guard lock{_sb->mutex()};
+		cachedPermissions_ = replyPermissions(reply);
+	}
+
+	auto invalidatePermissions() {
+		{
+			std::lock_guard lock{_sb->mutex()};
+			cachedPermissions_.reset();
+			++_sb->pendingPermissionChanges_;
+			++_sb->permissionEpoch_;
+		}
+		return frg::scope_exit{[this] {
+			std::lock_guard lock{_sb->mutex()};
+			--_sb->pendingPermissionChanges_;
+		}};
+	}
+
+	// Protected by the superblock mutex.
+	std::optional<InodePermissions> cachedPermissions_;
+	friend struct Superblock;
+
+public:
 	async::result<Error> chmod(int mode) override {
+		auto invalidate = invalidatePermissions();
 		managarm::fs::CntRequest req;
 		req.set_req_type(managarm::fs::CntReqType::NODE_CHMOD);
 		req.set_mode(mode);
@@ -369,11 +462,26 @@ struct Node : FsNode {
 		if(resp.error() != managarm::fs::Errors::SUCCESS)
 			co_return resp.error() | toPosixError;
 
+		if(_sb->lookupPermissionsSupported())
+			updatePermissions(resp);
 		co_return Error::success;
 	}
 
 	async::result<std::expected<void, Error>> chown(std::optional<uid_t> uid, std::optional<gid_t> gid) override {
-		managarm::fs::ChownRequest req;
+		auto invalidate = invalidatePermissions();
+		if(_sb->lookupPermissionsSupported())
+			co_return co_await remoteChown<true>(uid, gid);
+		co_return co_await remoteChown<false>(uid, gid);
+	}
+
+private:
+	template<bool withPermissions>
+	async::result<std::expected<void, Error>> remoteChown(std::optional<uid_t> uid, std::optional<gid_t> gid) {
+		using Request = std::conditional_t<withPermissions,
+				managarm::fs::ChownWithPermissionsRequest, managarm::fs::ChownRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::SvrResponse, managarm::fs::ChownResponse>;
+		Request req;
 		req.set_uid(uid.value_or(~0U));
 		req.set_gid(gid.value_or(~0U));
 
@@ -388,16 +496,19 @@ struct Node : FsNode {
 		if(auto e = checkServerIpc({offer.error(), send_req.error(), recv_resp.error()}); !e)
 			co_return std::unexpected{e.error() | toPosixError};
 
-		managarm::fs::ChownResponse resp;
+		Response resp;
 		if(!resp.ParseFromArray(recv_resp.data(), recv_resp.length()))
 			co_return std::unexpected{Error::ioError};
 		recv_resp.reset();
 		if(resp.error() != managarm::fs::Errors::SUCCESS)
 			co_return std::unexpected{resp.error() | toPosixError};
 
+		if constexpr(withPermissions)
+			updatePermissions(resp);
 		co_return {};
 	}
 
+public:
 	async::result<Error> utimensat(std::optional<timespec> atime, std::optional<timespec> mtime,
 			timespec ctime) override {
 		managarm::fs::UtimensatRequest req;
@@ -804,16 +915,34 @@ private:
 		return _sb->traverseLinksSupported();
 	}
 
+	bool hasPermissionAwareTraversal() override {
+		return _sb->lookupPermissionsSupported();
+	}
+
 	async::result<std::expected<smarter::shared_ptr<FsLink, LinkRc>, Error>>
 	getLinkOrCreate(FsLink *parent, Process *process, std::string name, mode_t mode,
 			bool exclusive, mode_t umask) override {
+		if(_sb->lookupPermissionsSupported())
+			co_return co_await remoteGetLinkOrCreate<true>(parent, process, std::move(name), mode, exclusive, umask);
+		co_return co_await remoteGetLinkOrCreate<false>(parent, process, std::move(name), mode, exclusive, umask);
+	}
+
+	template<bool withPermissions>
+	async::result<std::expected<smarter::shared_ptr<FsLink, LinkRc>, Error>>
+	remoteGetLinkOrCreate(FsLink *parent, Process *process, std::string name, mode_t mode,
+			bool exclusive, mode_t umask) {
+		using Request = std::conditional_t<withPermissions,
+				managarm::fs::GetLinkOrCreateWithPermissionsRequest, managarm::fs::GetLinkOrCreateRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::SvrResponse, managarm::fs::GetLinkOrCreateResponse>;
 		assert(this->getType() == VfsType::directory);
 
 		// The filesystem derives inheritance from its locked parent inode.
 		auto credentials = process ? process->threadGroup()->creationCredentials()
 				: protocols::fs::CreationCredentials{0, 0, {}};
 
-		managarm::fs::GetLinkOrCreateRequest req;
+		auto epoch = withPermissions ? _sb->permissionSnapshot() : std::nullopt;
+		Request req;
 		req.set_mode(mode);
 		req.set_umask(umask);
 		req.set_exclusive(exclusive);
@@ -836,7 +965,7 @@ private:
 				recv_resp.error()}); !e)
 			co_return std::unexpected{e.error() | toPosixError};
 
-		managarm::fs::GetLinkOrCreateResponse resp;
+		Response resp;
 		if(!resp.ParseFromArray(recv_resp.data(), recv_resp.length()))
 			co_return std::unexpected{Error::ioError};
 		recv_resp.reset();
@@ -844,10 +973,13 @@ private:
 			if(auto e = checkServerIpc(pull_node.error()); !e)
 				co_return std::unexpected{e.error() | toPosixError};
 
+			std::optional<LookupPermissions> permissions;
+			if constexpr(withPermissions)
+				permissions = lookupPermissions(resp, epoch);
 			smarter::shared_ptr<FsLink, LinkRc> result;
 			if (resp.file_type() == managarm::fs::FileType::DIRECTORY) {
 				result = _sb->internalizeStructural(parent, name,
-						resp.id(), pull_node.descriptor());
+						resp.id(), pull_node.descriptor(), permissions);
 			}else{
 				auto child = _sb->internalizePeripheralNode(resp.file_type(), resp.id(),
 						pull_node.descriptor());
@@ -863,7 +995,8 @@ private:
 	}
 
 	async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>>
-	traverseLinks(FsLink *parent, std::deque<std::string> path) override {
+	traverseLinks(FsLink *parent, std::deque<std::string> path,
+			const FileAccessCredentials *credentials) override {
 		// Resolve as many leading components as possible from the name cache.
 		size_t consumed = 0;
 		bool cacheMiss = false;
@@ -874,6 +1007,11 @@ private:
 			const auto &name = path.front();
 			if(name == "." || name == "..")
 				break; // PathResolver handles these itself once we return.
+			if(credentials) {
+				auto access = co_await checkNodeAccess(*credentials, *dir, X_OK);
+				if(access != Error::success)
+					co_return access;
+			}
 			auto cached = dir->lookupCache(name);
 			if(!cached) {
 				cacheMiss = true;
@@ -904,13 +1042,24 @@ private:
 		if(consumed && !cacheMiss)
 			co_return std::make_pair(std::move(lastLink), consumed);
 
-		auto remote = FRG_CO_TRY(co_await dir->remoteTraverseLinks(dirLink.get(), std::move(path)));
-		co_return std::make_pair(std::move(remote.first), consumed + remote.second);
+		auto remote = _sb->lookupPermissionsSupported()
+				? co_await dir->remoteTraverseLinks<true>(dirLink.get(), std::move(path), credentials)
+				: co_await dir->remoteTraverseLinks<false>(dirLink.get(), std::move(path), nullptr);
+		if(!remote)
+			co_return remote.error();
+		co_return std::make_pair(std::move(remote.value().first), consumed + remote.value().second);
 	}
 
+	template<bool withPermissions>
 	async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>>
-	remoteTraverseLinks(FsLink *parent, std::deque<std::string> path) {
-		managarm::fs::NodeTraverseLinksRequest req;
+	remoteTraverseLinks(FsLink *parent, std::deque<std::string> path,
+			const FileAccessCredentials *credentials) {
+		using Request = std::conditional_t<withPermissions,
+				managarm::fs::NodeTraverseLinksWithPermissionsRequest, managarm::fs::NodeTraverseLinksRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::NodeTraverseLinksWithPermissionsResponse, managarm::fs::NodeTraverseLinksResponse>;
+		auto epoch = withPermissions ? _sb->permissionSnapshot() : std::nullopt;
+		Request req;
 		for (auto &i : path)
 			req.add_path_segments(i);
 
@@ -939,7 +1088,7 @@ private:
 			co_return Error::ioError;
 		}
 
-		managarm::fs::NodeTraverseLinksResponse resp;
+		Response resp;
 		if(!resp.ParseFromArray(recv_resp.data(), recv_resp.length()))
 			co_return Error::ioError;
 		recv_resp.reset();
@@ -961,6 +1110,27 @@ private:
 		}
 
 		if(resp.error() != managarm::fs::Errors::SUCCESS) {
+			if constexpr(withPermissions) {
+				if(resp.permissions().size() != resp.links_traversed() || resp.links_traversed() >= path.size())
+					co_return Error::ioError;
+				if(credentials) {
+					auto access = co_await checkNodeAccess(*credentials, *this, X_OK);
+					if(access != Error::success)
+						co_return access;
+					if(!epoch || epoch != _sb->permissionSnapshot()) {
+						// No node lanes were returned. Resume the walk one checked component at a time.
+						auto first = co_await getLink(parent, path.front());
+						if(!first)
+							co_return first.error();
+						co_return std::make_pair(std::move(first.value()), size_t{1});
+					}
+					for(auto &attrs : resp.permissions()) {
+						auto access = checkAccess(*credentials, replyPermissions(attrs), VfsType::directory, X_OK);
+						if(access != Error::success)
+							co_return access;
+					}
+				}
+			}
 			// Only a single-component traversal identifies which name is absent.
 			if(resp.error() == managarm::fs::Errors::FILE_NOT_FOUND && path.size() == 1)
 				cacheLink(parent, path.front(), nullptr, resp.serial());
@@ -972,10 +1142,26 @@ private:
 		helix::UniqueLane pull_lane = pull_desc.descriptor();
 
 		if(!resp.links_traversed() || resp.links_traversed() > path.size()
-				|| resp.ids().empty() || resp.ids().size() > path.size()
+				|| resp.ids().size() != resp.links_traversed()
 				|| resp.serials().size() != resp.ids().size()) {
 			std::cout << "posix: malformed NodeTraverseLinksResponse" << std::endl;
 			co_return Error::ioError;
+		}
+
+		if constexpr(withPermissions) {
+			if(resp.permissions().size() != resp.ids().size())
+				co_return Error::ioError;
+		}
+
+		// Drain the reply before any permission check can issue another request to the server.
+		std::vector<helix::UniqueLane> nodeLanes;
+		nodeLanes.reserve(resp.ids().size());
+		for(size_t i = 0; i < resp.ids().size(); ++i) {
+			auto [pullNode] = co_await helix_ng::exchangeMsgs(
+					pull_lane, helix_ng::pullDescriptor(kHelRightInvoke | kHelRightManage));
+			if(auto e = checkServerIpc(pullNode.error()); !e)
+				co_return e.error() | toPosixError;
+			nodeLanes.emplace_back(pullNode.descriptor());
 		}
 
 		// The reply only reports inodes, so we cannot immediately tell which link they correspond to.
@@ -983,14 +1169,11 @@ private:
 		smarter::shared_ptr<FsLink, LinkRc> link = nullptr;
 		std::vector<smarter::shared_ptr<FsLink, LinkRc>> dirStack{parent->sharedFromThis()};
 		for (size_t i = 0; i < resp.ids().size(); i++) {
-			auto [pull_node] = co_await helix_ng::exchangeMsgs(
-				pull_lane,
-				helix_ng::pullDescriptor(kHelRightInvoke | kHelRightManage)
-			);
-
-			if(auto e = checkServerIpc(pull_node.error()); !e)
-				co_return e.error() | toPosixError;
-
+			if(credentials) {
+				auto access = co_await checkNodeAccess(*credentials, *dirStack.back()->getTarget(), X_OK);
+				if(access != Error::success)
+					co_return access;
+			}
 			bool last = i == resp.ids().size() - 1;
 
 			if (path[i] == ".") {
@@ -1004,12 +1187,16 @@ private:
 				continue;
 			}
 
+			std::optional<LookupPermissions> permissions;
+			if constexpr(withPermissions)
+				permissions = lookupPermissions(resp.permissions()[i], epoch);
+
 			if (!last || resp.file_type() == managarm::fs::FileType::DIRECTORY) {
 				link = _sb->internalizeStructural(dirStack.back().get(), path[i],
-						resp.ids()[i], pull_node.descriptor());
+						resp.ids()[i], std::move(nodeLanes[i]), permissions);
 			}else{
 				auto child = _sb->internalizePeripheralNode(resp.file_type(), resp.ids()[i],
-						pull_node.descriptor());
+						std::move(nodeLanes[i]), permissions);
 				link = _sb->internalizeLink(dirStack.back().get(), path[i], std::move(child));
 			}
 			static_cast<DirectoryNode *>(dirStack.back()->getTarget().get())
@@ -1029,6 +1216,7 @@ private:
 
 		auto owner = creationOwnership(proc);
 
+		auto epoch = _sb->permissionSnapshot();
 		managarm::fs::MkdirRequest req;
 		req.set_path(name);
 		req.set_mode(mode & ~umask);
@@ -1057,7 +1245,7 @@ private:
 				co_return e.error() | toPosixError;
 
 			auto result = _sb->internalizeStructural(parent, name,
-					resp.id(), pullNode.descriptor());
+					resp.id(), pullNode.descriptor(), lookupPermissions(resp, epoch));
 			pending.complete(resp.serial());
 			cacheLink(parent, name, result.get(), resp.serial());
 			co_return result;
@@ -1071,6 +1259,7 @@ private:
 	symlink(FsLink *parent, Process *process, std::string name, std::string path) override {
 		auto owner = creationOwnership(process);
 
+		auto epoch = _sb->permissionSnapshot();
 		managarm::fs::CntRequest req;
 		req.set_req_type(managarm::fs::CntReqType::NODE_SYMLINK);
 		req.set_name_length(name.size());
@@ -1103,7 +1292,7 @@ private:
 				co_return e.error() | toPosixError;
 
 			auto child = _sb->internalizePeripheralNode(managarm::fs::FileType::SYMLINK,
-					resp.id(), pullNode.descriptor());
+					resp.id(), pullNode.descriptor(), lookupPermissions(resp, epoch));
 			auto result = _sb->internalizeLink(parent, name, std::move(child));
 			pending.complete(resp.serial());
 			cacheLink(parent, name, result.get(), resp.serial());
@@ -1122,6 +1311,7 @@ private:
 			co_return std::move(*cached);
 		}
 
+		auto epoch = _sb->permissionSnapshot();
 		managarm::fs::GetLinkRequest req;
 		req.set_path(name);
 
@@ -1145,10 +1335,11 @@ private:
 			if(auto e = checkServerIpc(pull_node.error()); !e)
 				co_return e.error() | toPosixError;
 
+			auto permissions = lookupPermissions(resp, epoch);
 			smarter::shared_ptr<FsLink, LinkRc> result;
 			if(resp.file_type() == managarm::fs::FileType::DIRECTORY) {
 				result = _sb->internalizeStructural(parent, name,
-						resp.id(), pull_node.descriptor());
+						resp.id(), pull_node.descriptor(), permissions);
 			}else{
 				auto child = _sb->internalizePeripheralNode(resp.file_type(), resp.id(),
 						pull_node.descriptor());
@@ -1555,30 +1746,36 @@ smarter::shared_ptr<FsLink, LinkRc> Superblock::internalizeRoot(uint64_t id, hel
 	return makeReclaimableLink<Link>(linkReclaimer(), this, internalizeDirectory(id, std::move(lane)));
 }
 
-smarter::shared_ptr<Node> Superblock::internalizeDirectory(uint64_t id, helix::UniqueLane lane) {
+smarter::shared_ptr<Node> Superblock::internalizeDirectory(uint64_t id, helix::UniqueLane lane,
+		std::optional<LookupPermissions> permissions) {
 	std::lock_guard lock{_mutex};
 	auto entry = &_activeStructural[id];
-	if(auto intern = entry->lock(); intern)
+	if(auto intern = entry->lock(); intern) {
+		intern->seedPermissions(permissions);
 		return intern;
+	}
 
 	auto node = makeFsShared<DirectoryNode>(this, id, std::move(lane));
+	node->seedPermissions(permissions);
 	*entry = node;
 	return node;
 }
 
 smarter::shared_ptr<FsLink, LinkRc> Superblock::internalizeStructural(FsLink *parent,
-		std::string name, uint64_t id, helix::UniqueLane lane) {
+		std::string name, uint64_t id, helix::UniqueLane lane, std::optional<LookupPermissions> permissions) {
 	return internalizeLink(parent, std::move(name),
-			internalizeDirectory(id, std::move(lane)));
+			internalizeDirectory(id, std::move(lane), permissions));
 }
 
 smarter::shared_ptr<Node> Superblock::internalizePeripheralNode(int64_t type,
-		int id, helix::UniqueLane lane) {
+		int id, helix::UniqueLane lane, std::optional<LookupPermissions> permissions) {
 	std::lock_guard lock{_mutex};
 	auto entry = &_activePeripheralNodes[id];
 	auto intern = entry->lock();
-	if(intern)
+	if(intern) {
+		intern->seedPermissions(permissions);
 		return intern;
+	}
 
 	smarter::shared_ptr<Node> node;
 	switch(type) {
@@ -1591,6 +1788,7 @@ smarter::shared_ptr<Node> Superblock::internalizePeripheralNode(int64_t type,
 	default:
 		throw std::runtime_error("extern_fs: Unexpected file type");
 	}
+	node->seedPermissions(permissions);
 	*entry = node;
 	return node;
 }

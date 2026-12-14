@@ -248,6 +248,7 @@ constinit protocols::fs::FileOperations fileOperations{
 
 constinit protocols::fs::NodeOperations nodeOperations{
     .getStats = &getStats,
+    .provideLookupPermissions = true,
     .getLink = &getLink,
     .link = &link,
     .unlink = &unlink,

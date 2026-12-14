@@ -850,7 +850,13 @@ public:
 				co_return protocols::fs::Error::readOnlyFilesystem;
 
 			auto parentLink = resolver.currentLink();
-			auto nodeResult = co_await parentLink->getTarget()->mksocket(parentLink.get(), process,
+			auto parent = parentLink->getTarget();
+			co_await parent->inodeMutex.async_lock();
+			frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+			auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+			if(permission != Error::success)
+				co_return permission | protocols::fs::toFsProtoError;
+			auto nodeResult = co_await parent->mksocket(parentLink.get(), process,
 					resolver.nextComponent(), 0666, fsContext->getUmask());
 			if(!nodeResult) {
 				if(nodeResult.error() == Error::alreadyExists)

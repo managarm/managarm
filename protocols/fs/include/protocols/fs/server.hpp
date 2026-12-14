@@ -89,6 +89,8 @@ struct TraverseLinksError {
 	Error error;
 	// Mutation serial of the directory in which the failing lookup ran. Only set for fileNotFound.
 	uint64_t serial = 0;
+	// Directories reached before the failure, excluding the starting directory.
+	std::vector<TraversedLink> directories = {};
 };
 
 using TraverseLinksResult = std::expected<std::tuple<std::vector<TraversedLink>, FileType, size_t>,
@@ -250,6 +252,7 @@ private:
 
 struct NodeOperations {
 	async::result<FileStats> (*getStats)(std::shared_ptr<void> object);
+	bool provideLookupPermissions = false;
 
 	async::result<frg::expected<protocols::fs::Error, GetLinkResult>>
 	(*getLink)(std::shared_ptr<void> object, std::string name);

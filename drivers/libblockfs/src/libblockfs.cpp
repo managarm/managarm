@@ -266,7 +266,8 @@ struct HandlePartition {
 		managarm::fs::MountResponse resp;
 		resp.set_error(managarm::fs::Errors::SUCCESS);
 		resp.set_caps(managarm::fs::MountCaps::MC_CLIENT_EXCLUSIVE_NAMESPACE
-				| managarm::fs::MountCaps::MC_TRAVERSE_LINKS);
+				| managarm::fs::MountCaps::MC_TRAVERSE_LINKS
+				| managarm::fs::MountCaps::MC_LOOKUP_PERMISSIONS);
 		resp.set_root_inode(root->number);
 
 		auto ser = resp.SerializeAsString();
@@ -461,6 +462,16 @@ struct HandlePartition {
 			lockTime += lockTimer.elapsed();
 		}
 
+		if(oldInode->deadDirectory || newInode->deadDirectory) {
+			managarm::fs::SvrResponse resp;
+			resp.set_error(managarm::fs::Errors::FILE_NOT_FOUND);
+			auto ser = resp.SerializeAsString();
+			auto [sendResp] = co_await helix_ng::exchangeMsgs(conversation,
+				helix_ng::sendBuffer(ser.data(), ser.size()));
+			FRG_CO_TRY(checkClientIpc(sendResp.error()));
+			co_return {};
+		}
+
 		auto old_result = co_await oldInode->findEntry(req.old_name());
 		if(!old_result) {
 			managarm::fs::SvrResponse resp;
@@ -635,6 +646,8 @@ struct HandlePartition {
 				co_return {};
 			}
 			replacedEntry = new_entry.value();
+			if(result && victimInode && victimInode->fileType == kTypeDirectory)
+				victimInode->deadDirectory = true;
 			protocols::ostrace::Timer linkTimer;
 			auto link_result = co_await newInode->link(req.new_name(),
 					old_file.value().inode, old_file.value().fileType);

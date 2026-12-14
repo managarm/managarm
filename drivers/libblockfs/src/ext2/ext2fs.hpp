@@ -425,6 +425,9 @@ struct FileSystem;
 struct Inode final : BaseInode, std::enable_shared_from_this<Inode> {
 	Inode(FileSystem &fs, uint32_t number);
 
+	// Protected by inodeMutex. A retained inode cannot accept entries after rmdir.
+	bool deadDirectory = false;
+
 	DiskInode *diskInode();
 
 	arch::contiguous_pool *getSwapPool();

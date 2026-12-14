@@ -694,6 +694,8 @@ public:
 			std::vector<smarter::shared_ptr<File, FileHandle>> files, struct ucred creds);
 
 	virtual async::result<frg::expected<protocols::fs::Error>> truncate(size_t size);
+	// The open path has already checked write permission, even for a read-only descriptor.
+	virtual async::result<frg::expected<protocols::fs::Error>> truncateOnOpen();
 
 	virtual async::result<frg::expected<protocols::fs::Error>> allocate(int64_t offset, size_t size);
 

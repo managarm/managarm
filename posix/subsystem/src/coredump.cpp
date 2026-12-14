@@ -2,6 +2,7 @@
 #include <numeric>
 #include <print>
 #include <sys/procfs.h>
+#include <unistd.h>
 
 #include "process.hpp"
 
@@ -22,12 +23,30 @@ async::result<frg::expected<Error, smarter::shared_ptr<File, FileHandle>>> creat
 		co_return Error::readOnlyFilesystem;
 
 	auto directory = resolver.currentLink();
-	auto linkResult = co_await directory->getTarget()->getLinkOrCreate(directory.get(), proc, name, 0755);
-	if (!linkResult)
-		co_return linkResult.error();
-
-	auto link = linkResult.value();
-	auto fileResult = co_await link->getTarget()->open(proc, resolver.currentView(), std::move(link), semanticRead | semanticWrite);
+	auto parent = directory->getTarget();
+	co_await parent->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+	auto existing = co_await parent->getLink(directory.get(), resolver.nextComponent());
+	smarter::shared_ptr<FsLink, LinkRc> link;
+	if(existing && existing.value()) {
+		link = std::move(existing.value());
+		auto permission = co_await checkNodeAccess(resolver.accessCredentials(), *link->getTarget(), R_OK | W_OK);
+		if(permission != Error::success)
+			co_return permission;
+	} else {
+		if(!existing && existing.error() != Error::noSuchFile)
+			co_return existing.error();
+		auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+		if(permission != Error::success)
+			co_return permission;
+		auto created = co_await parent->getLinkOrCreate(directory.get(), proc, resolver.nextComponent(), 0755, true);
+		if(!created)
+			co_return created.error();
+		link = std::move(created.value());
+	}
+	inodeLock.unlock();
+	auto node = link->getTarget();
+	auto fileResult = co_await node->open(proc, resolver.currentView(), std::move(link), semanticRead | semanticWrite);
 	if (fileResult)
 		fileResult.value()->setWriteHold(std::move(writeHold));
 
@@ -82,9 +101,21 @@ size_t ntSizeAlign(size_t noteSize) {
 }
 
 // Removes a core file that could not be written completely.
-static async::result<void> removeCoreFile(FsLink *link) {
+static async::result<void> removeCoreFile(Process *process, FsLink *link) {
 	auto [parent, name] = link->getParentAndName();
-	auto res[[maybe_unused]] = co_await parent->getTarget()->unlink(std::move(name));
+	if(parent) {
+		auto node = parent->getTarget();
+		auto victim = link->getTarget();
+		auto inodeLocks = co_await lockInodes(*node, victim.get());
+		auto existing = co_await node->getLink(parent.get(), name);
+		if(existing && existing.value().get() == link) {
+			auto credentials = process->threadGroup()->effectiveFileCredentials();
+			auto permission = co_await checkDirectoryMutation(credentials, *node, victim.get());
+			if(permission != Error::success)
+				co_return;
+			auto res[[maybe_unused]] = co_await node->unlink(std::move(name));
+		}
+	}
 }
 
 static const auto simdStateSize = [] () -> size_t {
@@ -151,13 +182,13 @@ async::result<void> Process::coredump(TerminationState state) {
 
 	auto resizeResult = co_await file->truncate(memoryDumpOffset + memoryDumpSize);
 	if (!resizeResult) {
-		co_await removeCoreFile(file->associatedLink().get());
+		co_await removeCoreFile(this, file->associatedLink().get());
 		co_return;
 	}
 
 	auto memoryResult = co_await file->accessMemory();
 	if (!memoryResult || !*memoryResult) {
-		co_await removeCoreFile(file->associatedLink().get());
+		co_await removeCoreFile(this, file->associatedLink().get());
 		co_return;
 	}
 	auto memory = std::move(*memoryResult);
@@ -413,7 +444,7 @@ async::result<void> Process::coredump(TerminationState state) {
 
 	auto storeHeaders = co_await helix_ng::writeMemory(memory, 0, headers.size(), headers.data());
 	if(storeHeaders.error()) {
-		co_await removeCoreFile(file->associatedLink().get());
+		co_await removeCoreFile(this, file->associatedLink().get());
 		co_return;
 	}
 
@@ -427,7 +458,7 @@ async::result<void> Process::coredump(TerminationState state) {
 		for(size_t progress = 0; progress < area.size(); progress += buffer.size()) {
 			// The dump holds up the observation loop, so a kill has to end it here.
 			if(forceTermination) {
-				co_await removeCoreFile(file->associatedLink().get());
+				co_await removeCoreFile(this, file->associatedLink().get());
 				co_return;
 			}
 
@@ -440,7 +471,7 @@ async::result<void> Process::coredump(TerminationState state) {
 			auto storeMemory = co_await helix_ng::writeMemory(memory, fileOffset + progress,
 				chunk, buffer.data());
 			if(storeMemory.error()) {
-				co_await removeCoreFile(file->associatedLink().get());
+				co_await removeCoreFile(this, file->associatedLink().get());
 				co_return;
 			}
 		}

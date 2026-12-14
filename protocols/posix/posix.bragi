@@ -568,6 +568,7 @@ message AccessAtRequest 39 {
 head(128):
 	int32 fd;
 	int32 flags;
+	int32 mode;
 tail:
 	string path;
 }

@@ -1570,6 +1570,15 @@ struct HandleFileRequest {
 
 };
 
+template<typename Response>
+async::result<void> fillPermissions(Response &resp, const std::shared_ptr<void> &node,
+		const NodeOperations *ops) {
+	auto stats = co_await ops->getStats(node);
+	resp.set_mode(stats.mode);
+	resp.set_uid(stats.uid);
+	resp.set_gid(stats.gid);
+}
+
 struct HandleNodeRequest {
 	uint64_t id = 0;
 	timespec requestTimestamp = {};
@@ -1685,11 +1694,14 @@ struct HandleNodeRequest {
 			auto result = co_await node_ops->symlink(node, std::move(name), std::move(target), req.uid(), req.gid());
 
 			if (result) {
+				managarm::fs::SvrResponse resp;
+				if(node_ops->provideLookupPermissions)
+					co_await fillPermissions(resp, std::get<0>(result.value()), node_ops);
+
 				helix::UniqueLane local_lane, remote_lane;
 				std::tie(local_lane, remote_lane) = helix::createStream();
 				serveNode(std::move(local_lane), std::move(std::get<0>(result.value())), node_ops);
 
-				managarm::fs::SvrResponse resp;
 				resp.set_error(managarm::fs::Errors::SUCCESS);
 				resp.set_id(std::get<1>(result.value()));
 				resp.set_serial(std::get<2>(result.value()));
@@ -1720,6 +1732,8 @@ struct HandleNodeRequest {
 
 			managarm::fs::SvrResponse resp;
 			resp.set_error(result | toFsError);
+			if(result == Error::none && node_ops->provideLookupPermissions)
+				co_await fillPermissions(resp, node, node_ops);
 
 			auto ser = resp.SerializeAsString();
 			auto [send_resp] = co_await helix_ng::exchangeMsgs(
@@ -1792,11 +1806,13 @@ struct HandleNodeRequest {
 		}
 
 		if(std::get<0>(result.value())) {
+			managarm::fs::SvrResponse resp;
+			if(node_ops->provideLookupPermissions)
+				co_await fillPermissions(resp, std::get<0>(result.value()), node_ops);
 			helix::UniqueLane local_lane, remote_lane;
 			std::tie(local_lane, remote_lane) = helix::createStream();
 			serveNode(std::move(local_lane), std::move(std::get<0>(result.value())), node_ops);
 
-			managarm::fs::SvrResponse resp;
 			resp.set_error(managarm::fs::Errors::SUCCESS);
 			resp.set_id(std::get<1>(result.value()));
 			resp.set_serial(std::get<3>(result.value()));
@@ -1839,11 +1855,21 @@ struct HandleNodeRequest {
 		co_return {};
 	}
 
+	template<typename Request>
+		requires (std::same_as<Request, managarm::fs::NodeTraverseLinksRequest>
+			|| std::same_as<Request, managarm::fs::NodeTraverseLinksWithPermissionsRequest>)
 	async::result<std::expected<void, DispatchError>>
-	operator()(managarm::fs::NodeTraverseLinksRequest &&req, helix::BorrowedDescriptor conversation,
+	operator()(Request &&req, helix::BorrowedDescriptor conversation,
 			bragi::preamble preamble, std::shared_ptr<void> node,
 			const NodeOperations *node_ops) {
 		id = preamble.id();
+		constexpr bool withPermissions = std::same_as<Request, managarm::fs::NodeTraverseLinksWithPermissionsRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::NodeTraverseLinksWithPermissionsResponse, managarm::fs::NodeTraverseLinksResponse>;
+		if constexpr(withPermissions) {
+			if(!node_ops->provideLookupPermissions)
+				co_return std::unexpected{DispatchError::malformedMessage};
+		}
 
 		auto tailRes = co_await dispatchTail(req, conversation, preamble);
 		if(!tailRes)
@@ -1853,10 +1879,18 @@ struct HandleNodeRequest {
 		auto result = co_await node_ops->traverseLinks(node, std::deque(req.path_segments().begin(), req.path_segments().end()));
 
 		if (!result) {
-			managarm::fs::NodeTraverseLinksResponse resp;
+			Response resp;
 			resp.set_error(result.error().error | toFsError);
 			if (result.error().error == protocols::fs::Error::fileNotFound)
 				resp.set_serial(result.error().serial);
+			if constexpr(withPermissions) {
+				resp.set_links_traversed(result.error().directories.size());
+				for(const auto &directory : result.error().directories) {
+					managarm::fs::InodePermissions permissions;
+					co_await fillPermissions(permissions, directory.node, node_ops);
+					resp.add_permissions(permissions);
+				}
+			}
 
 			auto [send_resp, send_tail] = co_await helix_ng::exchangeMsgs(
 				conversation,
@@ -1870,7 +1904,7 @@ struct HandleNodeRequest {
 
 		auto [nodes, type, processedComponents] = result.value();
 
-		managarm::fs::NodeTraverseLinksResponse resp;
+		Response resp;
 		resp.set_error(managarm::fs::Errors::SUCCESS);
 		resp.set_links_traversed(processedComponents);
 		switch(type) {
@@ -1895,6 +1929,11 @@ struct HandleNodeRequest {
 		for (auto &link : nodes) {
 			resp.add_ids(link.id);
 			resp.add_serials(link.serial);
+			if constexpr(withPermissions) {
+				managarm::fs::InodePermissions permissions;
+				co_await fillPermissions(permissions, link.node, node_ops);
+				resp.add_permissions(permissions);
+			}
 		}
 
 		auto [send_resp, send_tail, push_desc] = co_await helix_ng::exchangeMsgs(
@@ -1918,7 +1957,7 @@ struct HandleNodeRequest {
 				helix_ng::pushDescriptor(remote_lane, kHelRightInvoke | kHelRightManage)
 			);
 
-			HEL_CHECK(push_node.error());
+			FRG_CO_TRY(checkClientIpc(push_node.error()));
 		}
 		co_return {};
 	}
@@ -1937,11 +1976,14 @@ struct HandleNodeRequest {
 		auto result = co_await node_ops->mkdir(node, req.path(), req.uid(), req.gid(), req.mode());
 
 		if (result) {
+			managarm::fs::SvrResponse resp;
+			if(node_ops->provideLookupPermissions)
+				co_await fillPermissions(resp, std::get<0>(result.value()), node_ops);
+
 			helix::UniqueLane local_lane, remote_lane;
 			std::tie(local_lane, remote_lane) = helix::createStream();
 			serveNode(std::move(local_lane), std::move(std::get<0>(result.value())), node_ops);
 
-			managarm::fs::SvrResponse resp;
 			resp.set_error(managarm::fs::Errors::SUCCESS);
 			resp.set_id(std::get<1>(result.value()));
 			resp.set_serial(std::get<2>(result.value()));
@@ -2165,11 +2207,21 @@ struct HandleNodeRequest {
 		co_return {};
 	}
 
+	template<typename Request>
+		requires (std::same_as<Request, managarm::fs::ChownRequest>
+			|| std::same_as<Request, managarm::fs::ChownWithPermissionsRequest>)
 	async::result<std::expected<void, DispatchError>>
-	operator()(managarm::fs::ChownRequest &&req, helix::BorrowedDescriptor conversation,
+	operator()(Request &&req, helix::BorrowedDescriptor conversation,
 			bragi::preamble preamble, std::shared_ptr<void> node,
 			const NodeOperations *node_ops) {
 		id = preamble.id();
+		constexpr bool withPermissions = std::same_as<Request, managarm::fs::ChownWithPermissionsRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::SvrResponse, managarm::fs::ChownResponse>;
+		if constexpr(withPermissions) {
+			if(!node_ops->provideLookupPermissions)
+				co_return std::unexpected{DispatchError::malformedMessage};
+		}
 		logBragiRequest(req);
 
 		auto error = co_await node_ops->chown(
@@ -2178,8 +2230,12 @@ struct HandleNodeRequest {
 		    (req.gid() == ~0U) ? std::nullopt : std::optional{req.gid()}
 		);
 
-		managarm::fs::ChownResponse resp;
+		Response resp;
 		resp.set_error(error | toFsError);
+		if constexpr(withPermissions) {
+			if(error == Error::none)
+				co_await fillPermissions(resp, node, node_ops);
+		}
 
 		auto ser = resp.SerializeAsString();
 		auto [send_resp] = co_await helix_ng::exchangeMsgs(
@@ -2266,11 +2322,21 @@ struct HandleNodeRequest {
 		co_return {};
 	}
 
+	template<typename Request>
+		requires (std::same_as<Request, managarm::fs::GetLinkOrCreateRequest>
+			|| std::same_as<Request, managarm::fs::GetLinkOrCreateWithPermissionsRequest>)
 	async::result<std::expected<void, DispatchError>>
-	operator()(managarm::fs::GetLinkOrCreateRequest &&req, helix::BorrowedDescriptor conversation,
+	operator()(Request &&req, helix::BorrowedDescriptor conversation,
 			bragi::preamble preamble, std::shared_ptr<void> node,
 			const NodeOperations *node_ops) {
 		id = preamble.id();
+		constexpr bool withPermissions = std::same_as<Request, managarm::fs::GetLinkOrCreateWithPermissionsRequest>;
+		using Response = std::conditional_t<withPermissions,
+				managarm::fs::SvrResponse, managarm::fs::GetLinkOrCreateResponse>;
+		if constexpr(withPermissions) {
+			if(!node_ops->provideLookupPermissions)
+				co_return std::unexpected{DispatchError::malformedMessage};
+		}
 
 		auto tailRes = co_await dispatchTail(req, conversation, preamble);
 		if(!tailRes)
@@ -2283,8 +2349,10 @@ struct HandleNodeRequest {
 		auto result = co_await node_ops->getLinkOrCreate(node, req.name(), req.mode(), req.umask(), req.exclusive(),
 			std::move(credentials));
 
-		managarm::fs::GetLinkOrCreateResponse resp;
+		Response resp;
 		if (result) {
+			if constexpr(withPermissions)
+				co_await fillPermissions(resp, std::get<0>(result.value()), node_ops);
 			helix::UniqueLane local_lane, remote_lane;
 			std::tie(local_lane, remote_lane) = helix::createStream();
 			serveNode(std::move(local_lane), std::move(std::get<0>(result.value())), node_ops);
@@ -2434,6 +2502,7 @@ async::detached serveNode(helix::UniqueLane lane, std::shared_ptr<void> node,
 			managarm::fs::UtimensatRequest,
 			managarm::fs::GetLinkRequest,
 			managarm::fs::NodeTraverseLinksRequest,
+			managarm::fs::NodeTraverseLinksWithPermissionsRequest,
 			managarm::fs::MkdirRequest,
 			managarm::fs::LinkRequest,
 			managarm::fs::UnlinkRequest,
@@ -2441,9 +2510,11 @@ async::detached serveNode(helix::UniqueLane lane, std::shared_ptr<void> node,
 			managarm::fs::ReadSymlinkRequest,
 			managarm::fs::NodeOpenRequest,
 			managarm::fs::ChownRequest,
+			managarm::fs::ChownWithPermissionsRequest,
 			managarm::fs::ObstructLinkRequest,
 			managarm::fs::UnobstructLinkRequest,
 			managarm::fs::GetLinkOrCreateRequest,
+			managarm::fs::GetLinkOrCreateWithPermissionsRequest,
 			managarm::fs::SwaponRequest
 		>(lane, HandleNodeRequest{}, node, node_ops);
 		if(!res) {

@@ -10,7 +10,7 @@
 #include "fs.hpp"
 #include "process.hpp"
 
-Error checkAccess(const FileAccessCredentials &credentials, const FileStats &stats,
+Error checkAccess(const FileAccessCredentials &credentials, const InodePermissions &stats,
 		VfsType type, int requested) {
 	assert(!(requested & ~(R_OK | W_OK | X_OK)));
 	static_assert(R_OK == S_IROTH && W_OK == S_IWOTH && X_OK == S_IXOTH);
@@ -149,6 +149,14 @@ async::result<frg::expected<Error, FileStats>> FsNode::getStats() {
 	co_return Error::illegalOperationTarget;
 }
 
+async::result<frg::expected<Error, InodePermissions>> FsNode::getPermissions() {
+	auto stats = co_await getStats();
+	if(!stats)
+		co_return stats.error();
+	co_return InodePermissions{stats.value().mode,
+			static_cast<uid_t>(stats.value().uid), static_cast<gid_t>(stats.value().gid)};
+}
+
 void FsNode::addObserver(std::shared_ptr<FsObserver> observer) {
 	if(!(_defaultOps & defaultSupportsObservers))
 		std::cout << "\e[31m" "posix: FsNode does not support observers" "\e[39m" << std::endl;
@@ -239,7 +247,12 @@ bool FsNode::hasTraverseLinks() {
 	return false;
 }
 
-async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>> FsNode::traverseLinks(FsLink *, std::deque<std::string>) {
+bool FsNode::hasPermissionAwareTraversal() {
+	return false;
+}
+
+async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>>
+FsNode::traverseLinks(FsLink *, std::deque<std::string>, const FileAccessCredentials *) {
 	std::cout << "posix: traverseLinks() is not implemented for this FsNode" << std::endl;
 	co_return Error::illegalOperationTarget;
 }
@@ -250,11 +263,24 @@ async::result<Error> FsNode::chmod(int mode) {
 	co_return Error::accessDenied;
 }
 
+async::result<Error> FsNode::chmodForCaller(Process &, int mode) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
+	co_return co_await chmod(mode);
+}
+
 async::result<std::expected<void, Error>> FsNode::chown(std::optional<uid_t> uid, std::optional<gid_t> gid) {
 	(void) uid;
 	(void) gid;
 	std::cout << "\e[31m" "posix: chown() is not implemented for this FsNode" "\e[39m" << std::endl;
 	co_return std::unexpected{Error::insufficientPermissions};
+}
+
+async::result<std::expected<void, Error>>
+FsNode::chownForCaller(Process &, std::optional<uid_t> uid, std::optional<gid_t> gid) {
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
+	co_return co_await chown(uid, gid);
 }
 
 async::result<Error> FsNode::utimensat(std::optional<timespec> atime, std::optional<timespec> mtime, timespec ctime) {
