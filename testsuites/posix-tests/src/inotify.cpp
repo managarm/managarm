@@ -1,8 +1,11 @@
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <initializer_list>
 #include <poll.h>
 #include <unistd.h>
 #include <sys/inotify.h>
@@ -36,7 +39,7 @@ DEFINE_TEST(inotify_unlink_child, ([] {
 	e = unlink(filePath);
 	assert(!e);
 
-	char buffer[(sizeof(inotify_event) + NAME_MAX + 1) * 2];
+	char buffer[(sizeof(inotify_event) + NAME_MAX + 1) * 3];
 	auto chunk = read(ifd, buffer, sizeof(inotify_event) + NAME_MAX + 1);
 	assert(chunk > 0);
 
@@ -74,14 +77,15 @@ DEFINE_TEST(inotify_unlink_child, ([] {
 	chunk = read(ifd, buffer, sizeof(buffer));
 	assert(chunk > 0 && size_t(chunk) >= sizeof(inotify_event));
 
-	memcpy(&evtHeader, buffer, sizeof(inotify_event));
-	assert(evtHeader.wd == wd);
-	assert((evtHeader.mask & IN_MODIFY) == IN_MODIFY);
-	assert(size_t(chunk) > sizeof(inotify_event) + evtHeader.len);
-
-	memcpy(&evtHeader, buffer + sizeof(inotify_event) + evtHeader.len, sizeof(inotify_event));
-	assert(evtHeader.wd == wd);
-	assert((evtHeader.mask & IN_ACCESS) == IN_ACCESS);
+	size_t offset = 0;
+	for(uint32_t mask : {IN_MODIFY, IN_ACCESS, IN_MODIFY}) {
+		assert(offset + sizeof(evtHeader) <= size_t(chunk));
+		memcpy(&evtHeader, buffer + offset, sizeof(evtHeader));
+		assert(evtHeader.wd == wd);
+		assert(evtHeader.mask == mask);
+		offset += sizeof(evtHeader) + evtHeader.len;
+	}
+	assert(offset == size_t(chunk));
 
 	memset(buffer, 0, sizeof(buffer));
 	chunk = read(ifd, buffer, sizeof(inotify_event) + NAME_MAX + 1);
@@ -119,6 +123,135 @@ DEFINE_TEST(inotify_unlink_child, ([] {
 	memcpy(&evtHeader, buffer, sizeof(inotify_event));
 	assert(evtHeader.wd == wd);
 	assert((evtHeader.mask & IN_DELETE_SELF) == IN_DELETE_SELF);
+}))
+
+DEFINE_TEST(inotify_coalescing_across_watches, ([] {
+	char dirPath[] = "/tmp/posix-tests-inotify.XXXXXX";
+	auto dir = mkdtemp(dirPath);
+	assert(dir);
+
+	int ifd = inotify_init1(IN_NONBLOCK);
+	assert(ifd >= 0);
+
+	int watches[2];
+	int watchIndex = 0;
+	for(const char *subdir : {"/a", "/b"}) {
+		std::string parent = std::string{dirPath} + subdir;
+		int ret = mkdir(parent.c_str(), 0700);
+		assert(!ret);
+		std::string path = parent + "/state";
+		int fd = creat(path.c_str(), 0600);
+		assert(fd >= 0);
+		int wd = inotify_add_watch(ifd, path.c_str(), IN_MODIFY);
+		assert(wd >= 0);
+		watches[watchIndex++] = wd;
+
+		for(int i = 0; i < 2; ++i) {
+			auto written = write(fd, "x", 1);
+			assert(written == 1);
+		}
+		ret = close(fd);
+		assert(!ret);
+	}
+	assert(watches[0] != watches[1]);
+
+	char buffer[(sizeof(inotify_event) + NAME_MAX + 1) * 2];
+	auto chunk = read(ifd, buffer, sizeof(buffer));
+	assert(chunk > 0);
+	size_t offset = 0;
+	for(int wd : watches) {
+		inotify_event event;
+		assert(offset + sizeof(event) <= size_t(chunk));
+		memcpy(&event, buffer + offset, sizeof(event));
+		assert(event.wd == wd);
+		assert(event.mask == IN_MODIFY);
+		offset += sizeof(event) + event.len;
+	}
+	assert(offset == size_t(chunk));
+
+	int ret = close(ifd);
+	assert(!ret);
+	for(const char *subdir : {"/a", "/b"}) {
+		std::string parent = std::string{dirPath} + subdir;
+		ret = unlink((parent + "/state").c_str());
+		assert(!ret);
+		ret = rmdir(parent.c_str());
+		assert(!ret);
+	}
+	ret = rmdir(dirPath);
+	assert(!ret);
+}))
+
+DEFINE_TEST(inotify_coalescing_create_delete, ([] {
+	char dirPath[] = "/tmp/posix-tests-inotify.XXXXXX";
+	auto dir = mkdtemp(dirPath);
+	assert(dir);
+	std::string path = std::string{dirPath} + "/state";
+
+	int ifd = inotify_init1(IN_NONBLOCK);
+	assert(ifd >= 0);
+	int wd = inotify_add_watch(ifd, dirPath, IN_CREATE | IN_DELETE);
+	assert(wd >= 0);
+
+	auto createFile = [&] {
+		int fd = creat(path.c_str(), 0600);
+		assert(fd >= 0);
+		int ret = close(fd);
+		assert(!ret);
+	};
+	auto checkEvents = [&](std::initializer_list<uint32_t> masks) {
+		char buffer[(sizeof(inotify_event) + NAME_MAX + 1) * 3];
+		auto chunk = read(ifd, buffer, sizeof(buffer));
+		assert(chunk > 0);
+		size_t offset = 0;
+		for(auto mask : masks) {
+			inotify_event event;
+			assert(offset + sizeof(event) <= size_t(chunk));
+			memcpy(&event, buffer + offset, sizeof(event));
+			assert(event.wd == wd);
+			assert(event.mask == mask);
+			assert(event.cookie == 0);
+			offset += sizeof(event);
+			assert(event.len && offset + event.len <= size_t(chunk));
+			assert(std::string(buffer + offset, strnlen(buffer + offset, event.len)) == "state");
+			offset += event.len;
+		}
+		assert(offset == size_t(chunk));
+	};
+
+	createFile();
+	int ret = unlink(path.c_str());
+	assert(!ret);
+	createFile();
+	checkEvents({IN_CREATE, IN_DELETE, IN_CREATE});
+	ret = unlink(path.c_str());
+	assert(!ret);
+	checkEvents({IN_DELETE});
+
+	ret = mkdir(path.c_str(), 0700);
+	assert(!ret);
+	ret = rmdir(path.c_str());
+	assert(!ret);
+	createFile();
+	checkEvents({IN_CREATE | IN_ISDIR, IN_DELETE | IN_ISDIR, IN_CREATE});
+
+	int updatedWd = inotify_add_watch(ifd, dirPath, IN_CREATE);
+	assert(updatedWd == wd);
+	ret = unlink(path.c_str());
+	assert(!ret);
+	ret = mkdir(path.c_str(), 0700);
+	assert(!ret);
+	ret = rmdir(path.c_str());
+	assert(!ret);
+	createFile();
+	checkEvents({IN_CREATE | IN_ISDIR, IN_CREATE});
+
+	ret = close(ifd);
+	assert(!ret);
+	ret = unlink(path.c_str());
+	assert(!ret);
+	ret = rmdir(dirPath);
+	assert(!ret);
 }))
 
 DEFINE_TEST(inotify_fionread, ([] {

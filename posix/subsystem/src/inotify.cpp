@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <async/cancellation.hpp>
 #include <async/recurring-event.hpp>
 #include <bragi/helpers-std.hpp>
@@ -75,19 +76,21 @@ public:
 		// Must be called with the mutex_ of the OpenFile held. Returns whether an event was queued.
 		bool queueLocked(OpenFile *f, uint32_t inotifyEvents, const std::string &name,
 				uint32_t cookie, bool isDir) {
-			auto preexists = std::ranges::find_if(f->_queue, [&name, inotifyEvents](auto a) {
-				return a.name == name && (a.events & inotifyEvents) == inotifyEvents;
-			}) != f->_queue.end();
-			if(preexists)
+			inotifyEvents &= mask | alwaysReturnedFlags;
+			if(!inotifyEvents)
 				return false;
 
 			if(isDir)
 				inotifyEvents |= IN_ISDIR;
 
-			if(!(inotifyEvents & (mask | alwaysReturnedFlags)))
-				return false;
+			if(!(inotifyEvents & IN_IGNORED) && !f->_queue.empty()) {
+				const auto &last = f->_queue.back();
+				if(last.descriptor == descriptor && last.events == inotifyEvents
+						&& last.cookie == cookie && last.name == name)
+					return false;
+			}
 
-			f->_queue.push_back(Packet{descriptor, inotifyEvents & (mask | alwaysReturnedFlags), name, cookie});
+			f->_queue.push_back(Packet{descriptor, inotifyEvents, name, cookie});
 			f->_inSeq = ++f->_currentSeq;
 			return true;
 		}
