@@ -254,6 +254,83 @@ DEFINE_TEST(inotify_coalescing_create_delete, ([] {
 	assert(!ret);
 }))
 
+DEFINE_TEST(inotify_watch_retirement, ([] {
+	int ifd = inotify_init1(IN_NONBLOCK);
+	assert(ifd >= 0);
+
+	struct Scenario {
+		int mask;
+		bool removeFirst;
+		int wd;
+	};
+	Scenario scenarios[] = {
+		{IN_DELETE_SELF, false, -1},
+		{IN_DELETE_SELF, false, -1},
+		{IN_MODIFY, false, -1},
+		{IN_DELETE_SELF, true, -1},
+	};
+
+	// Leave the events queued across deletions so descriptor reuse is exercised on Managarm.
+	int expectedBytes = 0;
+	for(auto &scenario : scenarios) {
+		char path[] = "/tmp/posix-tests-inotify.XXXXXX";
+		int fd = mkstemp(path);
+		assert(fd >= 0);
+		int ret = close(fd);
+		assert(!ret);
+
+		scenario.wd = inotify_add_watch(ifd, path, scenario.mask);
+		assert(scenario.wd >= 0);
+		if(scenario.removeFirst) {
+			ret = inotify_rm_watch(ifd, scenario.wd);
+			assert(!ret);
+		}
+		ret = unlink(path);
+		assert(!ret);
+
+		expectedBytes += sizeof(inotify_event);
+		if(!scenario.removeFirst && (scenario.mask & IN_DELETE_SELF))
+			expectedBytes += sizeof(inotify_event);
+		// The unlink request can still hold the tmpfs node when it sends its reply.
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+		int pending;
+		while(true) {
+			ret = ioctl(ifd, FIONREAD, &pending);
+			assert(!ret);
+			if(pending >= expectedBytes || std::chrono::steady_clock::now() >= deadline)
+				break;
+			usleep(1000);
+		}
+		assert(pending == expectedBytes);
+
+		ret = inotify_rm_watch(ifd, scenario.wd);
+		assert(ret == -1 && errno == EINVAL);
+	}
+
+	char buffer[sizeof(inotify_event) * 6];
+	auto chunk = read(ifd, buffer, sizeof(buffer));
+	assert(chunk == static_cast<ssize_t>(sizeof(buffer)));
+	size_t offset = 0;
+	auto checkEvent = [&](int wd, uint32_t mask) {
+		inotify_event event;
+		memcpy(&event, buffer + offset, sizeof(event));
+		assert(event.wd == wd);
+		assert(event.mask == mask);
+		assert(event.len == 0);
+		offset += sizeof(event);
+	};
+	for(const auto &scenario : scenarios) {
+		if(!scenario.removeFirst && (scenario.mask & IN_DELETE_SELF))
+			checkEvent(scenario.wd, IN_DELETE_SELF);
+		checkEvent(scenario.wd, IN_IGNORED);
+	}
+
+	chunk = read(ifd, buffer, sizeof(buffer));
+	assert(chunk == -1 && errno == EAGAIN);
+	int ret = close(ifd);
+	assert(!ret);
+}))
+
 DEFINE_TEST(inotify_fionread, ([] {
 	int ret = 0;
 	char dirPath[] = "/tmp/posix-tests-inotify.XXXXXX";
