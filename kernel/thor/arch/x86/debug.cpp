@@ -2,6 +2,7 @@
 #include <arch/io_space.hpp>
 #include <arch/register.hpp>
 #include <thor-internal/arch/debug.hpp>
+#include <thor-internal/kernel-log.hpp>
 #include <thor-internal/main.hpp>
 
 namespace thor {
@@ -71,50 +72,63 @@ static initgraph::Task registerBootSerialTask{&globalInitEngine, "x86.register-b
 	}
 };
 
-void PIOLogHandler::emit(frg::string_view record) {
+void PIOLogHandler::emit(LogPermit &permit, frg::string_view record) {
 	auto [md, msg] = destructureLogRecord(record);
-	auto csiSent = setPriority(md.severity);
-	printString(msg);
+	Writer writer{this, &permit};
+	auto csiSent = writer.setPriority(md.severity);
+	writer.printString(msg);
 	if (csiSent)
-		resetPriority();
-	printChar('\n');
-	flushSerial();
+		writer.resetPriority();
+	writer.printChar('\n');
+	writer.flushSerial();
 }
 
 void PIOLogHandler::emitUrgent(frg::string_view record) {
 	auto [md, msg] = destructureLogRecord(record);
-	auto csiSent = setPriority(md.severity);
-	printString("URGENT: ");
-	printString(msg);
+	LogPermit permit;
+	Writer writer{this, &permit};
+	auto csiSent = writer.setPriority(md.severity);
+	writer.printString("URGENT: ");
+	writer.printString(msg);
 	if (csiSent)
-		resetPriority();
-	printChar('\n');
-	flushSerial();
+		writer.resetPriority();
+	writer.printChar('\n');
+	writer.flushSerial();
 }
 
-void PIOLogHandler::flushSerial() {
+void PIOLogHandler::Writer::flushSerial() {
 	if(!serialBufferIndex)
 		return;
 
 	auto count = serialBufferIndex;
 	serialBufferIndex = 0;
-	// Output is lost while the UART is suspended.
-	if (isSuspended())
-		return;
 
 	auto base = arch::global_io.subspace(0x3F8);
-	while(!(base.load(lineStatus) & txReady)) {
-		// do nothing until the UART is ready to transmit.
+	bool done = false;
+	while(!done) {
+		auto granted = permit->access([&] {
+			// Output is lost while the UART is suspended.
+			if (handler->isSuspended()) {
+				done = true;
+				return;
+			}
+			// do nothing until the UART is ready to transmit.
+			if(!(base.load(lineStatus) & txReady))
+				return;
+			base.store_iterative(data, serialBuffer.data(), count);
+			done = true;
+		});
+		if (!granted)
+			return;
 	}
-	base.store_iterative(data, serialBuffer.data(), count);
 }
 
-void PIOLogHandler::printString(frg::string_view str) {
+void PIOLogHandler::Writer::printString(frg::string_view str) {
 	for (size_t i = 0; i < str.size(); i++)
 		printChar(str[i]);
 }
 
-void PIOLogHandler::printChar(char c) {
+void PIOLogHandler::Writer::printChar(char c) {
 	auto bufferSerial = [this](uint8_t val) {
 		serialBuffer[serialBufferIndex++] = val;
 		if (serialBufferIndex == serialBuffer.size())
@@ -129,11 +143,11 @@ void PIOLogHandler::printChar(char c) {
 
 	if(debugToBochs) {
 		auto base = arch::global_io.subspace(0xE9);
-		base.store(data, c);
+		permit->access([&] { base.store(data, c); });
 	}
 }
 
-bool PIOLogHandler::setPriority(Severity prio) {
+bool PIOLogHandler::Writer::setPriority(Severity prio) {
 	int c;
 	switch(prio) {
 		case Severity::emergency:
@@ -159,7 +173,7 @@ bool PIOLogHandler::setPriority(Severity prio) {
 	return true;
 }
 
-void PIOLogHandler::resetPriority() {
+void PIOLogHandler::Writer::resetPriority() {
 	printString("\e[39m");
 }
 
