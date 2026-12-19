@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <async/cancellation.hpp>
 #include <async/recurring-event.hpp>
 #include <bragi/helpers-std.hpp>
@@ -61,33 +62,39 @@ public:
 			if(!f)
 				return;
 
+			smarter::shared_ptr<FsNode> watchedNode;
+			bool queued;
 			{
 				std::lock_guard lock{f->mutex_};
 				// FsNode may still notify us after removeWatch(); nothing may follow IN_IGNORED.
 				if(removed)
 					return;
-				if(!queueLocked(f.get(), inotifyEvents, name, cookie, isDir))
-					return;
+				queued = queueLocked(f.get(), inotifyEvents, name, cookie, isDir);
+				if(events & FsObserver::deleteSelfEvent)
+					queued |= f->retireWatchLocked(*this, watchedNode);
 			}
-			f->_statusBell.raise();
+			if(queued)
+				f->_statusBell.raise();
 		}
 
 		// Must be called with the mutex_ of the OpenFile held. Returns whether an event was queued.
 		bool queueLocked(OpenFile *f, uint32_t inotifyEvents, const std::string &name,
 				uint32_t cookie, bool isDir) {
-			auto preexists = std::ranges::find_if(f->_queue, [&name, inotifyEvents](auto a) {
-				return a.name == name && (a.events & inotifyEvents) == inotifyEvents;
-			}) != f->_queue.end();
-			if(preexists)
+			inotifyEvents &= mask | alwaysReturnedFlags;
+			if(!inotifyEvents)
 				return false;
 
 			if(isDir)
 				inotifyEvents |= IN_ISDIR;
 
-			if(!(inotifyEvents & (mask | alwaysReturnedFlags)))
-				return false;
+			if(!(inotifyEvents & IN_IGNORED) && !f->_queue.empty()) {
+				const auto &last = f->_queue.back();
+				if(last.descriptor == descriptor && last.events == inotifyEvents
+						&& last.cookie == cookie && last.name == name)
+					return false;
+			}
 
-			f->_queue.push_back(Packet{descriptor, inotifyEvents & (mask | alwaysReturnedFlags), name, cookie});
+			f->_queue.push_back(Packet{descriptor, inotifyEvents, name, cookie});
 			f->_inSeq = ++f->_currentSeq;
 			return true;
 		}
@@ -115,6 +122,8 @@ public:
 		std::unordered_map<int, std::shared_ptr<Watch>> watches;
 		{
 			std::lock_guard lock{mutex_};
+			for(const auto &[_, watch] : watches_)
+				watch->removed = true;
 			watches = std::move(watches_);
 		}
 
@@ -273,17 +282,8 @@ public:
 			auto it = watches_.find(wd);
 			if(it == watches_.end())
 				return false;
-			watch = std::move(it->second);
-			watches_.erase(it);
-
-			node = watch->node.lock();
-			if(node) {
-				node->removeObserver(watch.get());
-				queued = watch->queueLocked(this, IN_IGNORED, {}, 0, false);
-			}
-			// The descriptor can be reused once IN_IGNORED is queued; stale notifications see removed.
-			watch->removed = true;
-			descriptorAllocator_.free(wd);
+			watch = it->second;
+			queued = retireWatchLocked(*watch, node);
 		}
 
 		if(queued)
@@ -342,6 +342,19 @@ public:
 	}
 
 private:
+	// The caller holds mutex_ and keeps the watch and any live node alive until unlocking.
+	bool retireWatchLocked(Watch &watch, smarter::shared_ptr<FsNode> &node) {
+		node = watch.node.lock();
+		if(node)
+			node->removeObserver(&watch);
+
+		bool queued = watch.queueLocked(this, IN_IGNORED, {}, 0, false);
+		watch.removed = true;
+		watches_.erase(watch.descriptor);
+		descriptorAllocator_.free(watch.descriptor);
+		return queued;
+	}
+
 	helix::UniqueLane _passthrough;
 	async::cancellation_event cancelServe_;
 
