@@ -112,6 +112,8 @@ public:
 		b->_remote = a->weakFile();
 		a->_currentState = State::connected;
 		b->_currentState = State::connected;
+		a->_outSeq = ++a->_currentSeq;
+		b->_outSeq = ++b->_currentSeq;
 	}
 
 	static void serve(smarter::shared_ptr<OpenFile> file) {
@@ -136,6 +138,11 @@ public:
 			_ownerUid = credentialProcess->threadGroup()->uid();
 			_ownerGid = credentialProcess->threadGroup()->gid();
 		}
+
+		if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+			_errSeq = _currentSeq;
+		else
+			_outSeq = _currentSeq;
 	}
 
 	void handleClose() override {
@@ -728,11 +735,11 @@ public:
 					co_return Error::fileClosed;
 				sequence = _currentSeq;
 
-				// Listening sockets cannot be written to; otherwise, for now
-				// making sockets always writable is sufficient.
 				edges = 0;
-				if (!listen_)
+				if (_outSeq > past_seq)
 					edges |= EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+				if (_errSeq > past_seq)
+					edges |= EPOLLERR;
 				if (socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
 					if (_hupSeq > past_seq)
 						edges |= EPOLLHUP | EPOLLIN | EPOLLRDNORM;
@@ -765,9 +772,7 @@ public:
 	async::result<frg::expected<Error, PollStatusResult>>
 	pollStatus(Process *) override {
 		std::lock_guard lock{unSocketMutex};
-		int events = 0;
-		if(!listen_)
-			events |= EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+		int events = _writePollEvents();
 		if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
 			if(_currentState == State::remoteShutDown)
 				events |= EPOLLHUP | EPOLLIN | EPOLLRDNORM;
@@ -888,12 +893,18 @@ public:
 		if (sa.sun_family == AF_UNSPEC) {
 			// POSIX 1003.1-2024: If the sa_family member of address is AF_UNSPEC,
 			// the socket's peer address shall be reset.
-			std::lock_guard lock{unSocketMutex};
-			// A concurrent close wins; closed sockets must stay closed.
-			if(_currentState == State::closed)
-				co_return protocols::fs::Error::illegalArguments;
-			_currentState = State::null;
-			_remote = {};
+			{
+				std::lock_guard lock{unSocketMutex};
+				// A concurrent close wins; closed sockets must stay closed.
+				if(_currentState == State::closed)
+					co_return protocols::fs::Error::illegalArguments;
+				_currentState = State::null;
+				_remote = {};
+				// Unconnected connection-mode sockets report EPOLLERR
+				if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+					_errSeq = ++_currentSeq;
+			}
+			_statusBell.raise();
 			co_return protocols::fs::Error::none;
 		} else if(sa.sun_family != AF_UNIX) {
 			co_return protocols::fs::Error::illegalArguments;
@@ -1029,6 +1040,20 @@ private:
 			if(!co_await _statusBell.async_wait_if(locked, c))
 				co_return;
 		}
+	}
+
+	// Returns the level-triggered poll events that concern writing.
+	// Must be called with unSocketMutex held.
+	int _writePollEvents() {
+		// Listening sockets cannot be written to.
+		if(listen_)
+			return 0;
+		// Writes to unconnected connection-mode sockets fail with ENOTCONN.
+		if((socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+				&& _currentState == State::null)
+			return EPOLLERR;
+		// For now making sockets always writable is sufficient.
+		return EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
 	}
 
 	// Returns the peer, or null if there is none.
@@ -1330,6 +1355,12 @@ private:
 	uint64_t _hupSeq = 0;
 	// Protected by unSocketMutex.
 	uint64_t _inSeq;
+	// Sequence numbers of the last time that _writePollEvents() started to report
+	// EPOLLOUT and EPOLLERR, respectively.
+	// Protected by unSocketMutex.
+	uint64_t _outSeq = 0;
+	// Protected by unSocketMutex.
+	uint64_t _errSeq = 0;
 
 	// Sockets whose connect() waits for us to accept() them.
 	// Protected by unSocketMutex.
