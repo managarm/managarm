@@ -6,6 +6,7 @@
 #include <helix/dispatcher-pool.hpp>
 #include <helix/ipc.hpp>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <print>
 #include <protocols/fs/common.hpp>
@@ -263,7 +264,14 @@ public:
 			return desc;
 		}
 
-		auto descriptor = descriptorAllocator_.allocate();
+		// Allocate cyclically like Linux, so queued events for a removed watch
+		// cannot immediately be mistaken for events from a replacement watch.
+		assert(watches_.size() < static_cast<size_t>(std::numeric_limits<int>::max()));
+		int descriptor;
+		do {
+			descriptor = nextDescriptor_;
+			nextDescriptor_ = descriptor == std::numeric_limits<int>::max() ? 1 : descriptor + 1;
+		} while(watches_.contains(descriptor));
 		auto watch = std::make_shared<Watch>(weakFile(), descriptor, mask, node);
 		watches_.insert({descriptor, watch});
 		// Registered under mutex_ such that removeWatch() always finds the observer.
@@ -351,7 +359,6 @@ private:
 		bool queued = watch.queueLocked(this, IN_IGNORED, {}, 0, false);
 		watch.removed = true;
 		watches_.erase(watch.descriptor);
-		descriptorAllocator_.free(watch.descriptor);
 		return queued;
 	}
 
@@ -364,7 +371,7 @@ private:
 	std::deque<Packet> _queue;
 
 	// Protected by mutex_.
-	id_allocator<int> descriptorAllocator_{1};
+	int nextDescriptor_ = 1;
 	// Protected by mutex_.
 	std::unordered_map<int, std::shared_ptr<Watch>> watches_;
 

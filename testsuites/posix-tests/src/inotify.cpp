@@ -401,3 +401,30 @@ DEFINE_TEST(inotify_fionread, ([] {
 	ret = rmdir(dirPath);
 	assert(!ret);
 }))
+
+DEFINE_TEST(inotify_watch_descriptor_reuse, ([] {
+	char path[] = "/tmp/posix-tests-inotify.XXXXXX";
+	int fd = mkstemp(path);
+	assert(fd >= 0);
+	int ifd = inotify_init1(IN_NONBLOCK);
+	assert(ifd >= 0);
+
+	int first = inotify_add_watch(ifd, path, IN_MODIFY);
+	assert(first > 0);
+	assert(inotify_rm_watch(ifd, first) == 0);
+	int second = inotify_add_watch(ifd, path, IN_MODIFY);
+	assert(second > 0 && second != first);
+	assert(inotify_rm_watch(ifd, second) == 0);
+	int third = inotify_add_watch(ifd, path, IN_MODIFY);
+	assert(third > 0 && third != first && third != second);
+
+	// Both removal events must still identify their original watches.
+	inotify_event events[2];
+	assert(read(ifd, events, sizeof(events)) == sizeof(events));
+	assert(events[0].wd == first && events[0].mask == IN_IGNORED);
+	assert(events[1].wd == second && events[1].mask == IN_IGNORED);
+
+	assert(close(ifd) == 0);
+	assert(close(fd) == 0);
+	assert(unlink(path) == 0);
+}))
