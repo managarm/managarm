@@ -62,6 +62,7 @@ chargeAndAllocate(Hierarchy *hierarchy, PhysicalKind kind, FetchFlags flags,
 		hierarchy->unchargeMemory(kPageSize);
 		co_return std::unexpected{physical.error()};
 	}
+	globalPfnDb().prepare(*physical, kPageSize);
 	co_return *physical;
 }
 
@@ -76,6 +77,7 @@ tryChargeAndAllocate(Hierarchy *hierarchy, size_t size, PhysicalKind kind, int a
 		hierarchy->unchargeMemory(size);
 		return std::unexpected{physical.error()};
 	}
+	globalPfnDb().prepare(*physical, size);
 	return *physical;
 }
 
@@ -1199,6 +1201,7 @@ public:
 		PageAccessor accessor{_zeroPage};
 		memset(accessor.get(), 0, kPageSize);
 
+		globalPfnDb().prepare(_zeroPage, kPageSize);
 		globalPfnDb().insert(_zeroPage, PfnDescriptor::otherPage());
 	}
 	ZeroMemory(const ZeroMemory &) = delete;
@@ -1299,6 +1302,7 @@ ImmediateMemory::create(size_t length) {
 		PageAccessor accessor{physical};
 		memset(accessor.get(), 0, kPageSize);
 
+		globalPfnDb().prepare(physical, kPageSize);
 		globalPfnDb().insert(physical, PfnDescriptor::otherPage());
 		ptr->_physicalPages[i] = physical;
 	}
@@ -1320,28 +1324,46 @@ ImmediateMemory::~ImmediateMemory() {
 coroutine<frg::expected<Error>> ImmediateMemory::resize(size_t newSize) {
 	assert(currentIpl() == ipl::exceptionalWork);
 
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&_mutex);
+	// Frames are allocated outside of the mutex.
+	PageChain frames;
+	frg::scope_exit freeFrames{[&] {
+		while(!frames.empty())
+			physicalAllocator->free(frames.pop(), kPageSize);
+	}};
 
-		size_t currentNumPages = _physicalPages.size();
-		size_t newNumPages = (newSize + kPageSize - 1) >> kPageShift;
-		assert(newNumPages >= currentNumPages);
-		_physicalPages.resize(newNumPages, PhysicalAddr(-1));
-		for(size_t i = currentNumPages; i < newNumPages; ++i) {
+	while(true) {
+		size_t numMissing;
+		{
+			auto irqLock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&_mutex);
+
+			size_t currentNumPages = _physicalPages.size();
+			size_t newNumPages = (newSize + kPageSize - 1) >> kPageShift;
+			assert(newNumPages >= currentNumPages);
+			if(frames.size() >= newNumPages - currentNumPages) {
+				_physicalPages.resize(newNumPages, PhysicalAddr(-1));
+				for(size_t i = currentNumPages; i < newNumPages; ++i) {
+					auto physical = frames.pop();
+
+					PageAccessor accessor{physical};
+					memset(accessor.get(), 0, kPageSize);
+
+					globalPfnDb().insert(physical, PfnDescriptor::otherPage());
+					_physicalPages[i] = physical;
+				}
+				co_return {};
+			}
+			numMissing = newNumPages - currentNumPages - frames.size();
+		}
+
+		for(size_t i = 0; i < numMissing; ++i) {
 			auto physical = physicalAllocator->allocate(kPageSize, 64);
 			if(physical == PhysicalAddr(-1))
 				co_return Error::noMemory;
-
-			PageAccessor accessor{physical};
-			memset(accessor.get(), 0, kPageSize);
-
-			globalPfnDb().insert(physical, PfnDescriptor::otherPage());
-			_physicalPages[i] = physical;
+			globalPfnDb().prepare(physical, kPageSize);
+			frames.push(physical);
 		}
 	}
-
-	co_return {};
 }
 
 Error ImmediateMemory::lockRange(uintptr_t, size_t) {
@@ -1476,6 +1498,7 @@ HardwareMemory::HardwareMemory(CtorToken, PhysicalAddr base, size_t length, Cach
 	assert(!(base % kPageSize));
 	assert(!(length % kPageSize));
 
+	globalPfnDb().prepare(_base, _length);
 	for(PhysicalAddr pa = _base; pa < _base + _length; pa += kPageSize)
 		globalPfnDb().insertOrExchange(pa, [](frg::optional<PfnDescriptor> descriptor) {
 			if(!descriptor)
@@ -1707,6 +1730,10 @@ AllocatedMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 		memset(accessor.get(), 0, kPageSize);
 	}
 
+	// Nodes for the insertion below, allocated outside of the mutex.
+	ChunkTree::magazine nodes{AccountAllocator{_hierarchy->controller()}};
+	nodes.reserve(1, 1);
+
 	{
 		auto irqLock = frg::guard(&irqMutex());
 		auto lock = frg::guard(&_mutex);
@@ -1715,7 +1742,8 @@ AllocatedMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 		if(!_physicalChunks.find(index)) {
 			for(size_t pg_progress = 0; pg_progress < _chunkSize; pg_progress += kPageSize)
 				globalPfnDb().insert(physical + pg_progress, PfnDescriptor::otherPage());
-			_physicalChunks.insert(index, physical);
+			auto entry = _physicalChunks.insert(nodes, index, physical);
+			assert(entry);
 			physical = PhysicalAddr(-1);
 		}
 	}
@@ -2014,6 +2042,8 @@ coroutine<void> ManagedSpace::_runReclaimLoop() {
 }
 
 coroutine<void> ManagedSpace::_runDrainLoop() {
+	// Whether the previous pass lacked nodes for claimSlot().
+	bool lacksNodes = false;
 	while(true) {
 		co_await _dirtyEvent.async_wait_if([this] () -> bool {
 			auto irqLock = frg::guard(&irqMutex());
@@ -2059,6 +2089,13 @@ coroutine<void> ManagedSpace::_runDrainLoop() {
 			);
 		}
 
+		// Nodes for claimSlot(), allocated outside of the mutex.
+		// They do not outlive the pass, so they are freed before dispose() continues.
+		PageTree::magazine pageNodes{AccountAllocator{hierarchy->controller()}};
+		if(lacksNodes)
+			pageNodes.reserve(1, 1);
+		lacksNodes = false;
+
 		ManageList mgmtPending;
 		{
 			auto irqLock = frg::guard(&irqMutex());
@@ -2076,8 +2113,15 @@ coroutine<void> ManagedSpace::_runDrainLoop() {
 				auto *page = frg::container_of(cp, &ManagedPage::cachePage);
 				assert(page->transactionState == TxState::dirty);
 				assert(!page->discarded || page->discardMode == DiscardMode::keepDirty);
+				auto outcome = claimSlot(pageNodes, page);
+				if(outcome == ClaimOutcome::noNodes) {
+					// The next pass continues once the nodes are allocated; it must not be delayed.
+					lacksNodes = true;
+					_writebackExpedited = true;
+					break;
+				}
 				// Dirty pages hold no slot, so once a claim fails, all further claims fail too.
-				if(!claimSlot(page))
+				if(outcome == ClaimOutcome::noSlot)
 					break;
 				_dequeueDirty(page);
 				page->transactionState = TxState::wantWriteback;
@@ -2085,7 +2129,7 @@ coroutine<void> ManagedSpace::_runDrainLoop() {
 				anyPromoted = true;
 			}
 
-			if(!anyPromoted && !_dirtyList.empty())
+			if(!anyPromoted && !lacksNodes && !_dirtyList.empty())
 				_drainBlocked = true;
 			if(anyPromoted)
 				_progressManagement(mgmtPending);
@@ -2170,9 +2214,9 @@ coroutine<void> ManagedSpace::_runInvalidationLoop() {
 	_runningLoops.done();
 }
 
-bool ManagedSpace::claimSlot(ManagedPage *) {
+ManagedSpace::ClaimOutcome ManagedSpace::claimSlot(PageTree::magazine &, ManagedPage *) {
 	// File caches write back to their backing store, so pages always hold their slot.
-	return true;
+	return ClaimOutcome::claimed;
 }
 
 void ManagedSpace::_releaseSlot(ManagedPage *) {}
@@ -2443,15 +2487,18 @@ SwapSpace::Region::Region(unsigned int regionIndex, size_t numSlots, AccountAllo
 	}
 }
 
-bool SwapSpace::claimSlot(ManagedPage *page) {
+ManagedSpace::ClaimOutcome SwapSpace::claimSlot(PageTree::magazine &nodes, ManagedPage *page) {
 	if(page->hasSlot())
-		return true;
+		return ClaimOutcome::claimed;
 	auto offset = _allocateOffset();
 	if(!offset)
-		return false;
+		return ClaimOutcome::noSlot;
+	if(!pages.insert(nodes, *offset, page)) {
+		_freeOffset(*offset);
+		return ClaimOutcome::noNodes;
+	}
 	page->cachePage.identity = *offset;
-	pages.insert(*offset, page);
-	return true;
+	return ClaimOutcome::claimed;
 }
 
 void SwapSpace::_releaseSlot(ManagedPage *page) {
@@ -2646,8 +2693,12 @@ ManagedSpace::ManagedPage *ManagedSpace::findPage(uint64_t index) {
 	return *it;
 }
 
-ManagedSpace::ManagedPage *ManagedSpace::findOrInsertPage(uint64_t index) {
-	auto [it, wasInserted] = pages.find_or_insert(index, nullptr);
+ManagedSpace::ManagedPage *ManagedSpace::findOrInsertPage(PageTree::magazine &nodes,
+		uint64_t index) {
+	auto ins = pages.find_or_insert(nodes, index, nullptr);
+	if(!ins)
+		return nullptr;
+	auto [it, wasInserted] = *ins;
 	if(wasInserted) {
 		AccountAllocator alloc{hierarchy->controller()};
 		*it = frg::construct<ManagedPage>(alloc, this, index);
@@ -2672,25 +2723,42 @@ Error ManagedSpace::lockPages(uintptr_t offset, size_t size) {
 	if(!pages)
 		return pages.error();
 
-	auto irq_lock = frg::guard(&irqMutex());
-	auto lock = frg::guard(&mutex);
+	PageTree::magazine pageNodes{AccountAllocator{hierarchy->controller()}};
+	SlotStateTree::magazine slotNodes{AccountAllocator{hierarchy->controller()}};
 
-	for(auto index = pages->first; index < pages->end; index++) {
-		if(!isSwapSpace) {
-			lockPage(findOrInsertPage(index));
-			continue;
+	auto index = pages->first;
+	while(true) {
+		{
+			auto irq_lock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&mutex);
+
+			for(; index < pages->end; index++) {
+				if(!isSwapSpace) {
+					auto pit = findOrInsertPage(pageNodes, index);
+					if(!pit)
+						break;
+					lockPage(pit);
+					continue;
+				}
+				// On swap spaces, the daemon may only access pages while it serves their transactions.
+				auto pit = findPage(index);
+				if(!pit || !isHandedToManager(pit)) {
+					// Unwind the locks we already took.
+					for(auto uindex = pages->first; uindex < index; uindex++)
+						_unlockSlot(findPage(uindex));
+					return Error::fault;
+				}
+				if(!_lockSlot(slotNodes, pit))
+					break;
+			}
+			if(index >= pages->end)
+				return Error::success;
 		}
-		// On swap spaces, the daemon may only access pages while it serves their transactions.
-		auto pit = findPage(index);
-		if(!pit || !isHandedToManager(pit)) {
-			// Unwind the locks we already took.
-			for(auto uindex = pages->first; uindex < index; uindex++)
-				_unlockSlot(findPage(uindex));
-			return Error::fault;
-		}
-		_lockSlot(pit);
+
+		// The loop above lacks nodes; allocate them without the mutex held and resume.
+		pageNodes.refill();
+		slotNodes.refill();
 	}
-	return Error::success;
 }
 
 // Note: Neither offset nor size are necessarily multiples of the page size.
@@ -2755,10 +2823,14 @@ void ManagedSpace::unlockPageAndRaise(ManagedPage *page, bool dirty) {
 		_discardEvent.raise();
 }
 
-void ManagedSpace::_lockSlot(ManagedPage *page) {
+bool ManagedSpace::_lockSlot(SlotStateTree::magazine &nodes, ManagedPage *page) {
 	assert(isSwapSpace);
-	auto [state, wasInserted] = _slotStates.find_or_insert(page->cachePage.identity);
+	auto ins = _slotStates.find_or_insert(nodes, page->cachePage.identity);
+	if(!ins)
+		return false;
+	auto [state, wasInserted] = *ins;
 	state->locks++;
+	return true;
 }
 
 void ManagedSpace::_unlockSlot(ManagedPage *page) {
@@ -2891,7 +2963,12 @@ ManagedSpace::initializePage(ManagedPage *page, FetchFlags flags, PhysicalAddr &
 		for(size_t i = 1; i <= numReadaheadPages; ++i) {
 			if(!(index + i < numPages))
 				break;
-			auto pit = findOrInsertPage(index + i);
+			auto pit = findOrInsertPage(readaheadFrames->nodes, index + i);
+			if(!pit) {
+				// Once the page can be inserted, it needs a frame as well.
+				++readaheadFrames->missing;
+				continue;
+			}
 			if(pit->loadState == LoadState::missing
 					&& pit->transactionState == TxState::none) {
 				if(pit->physical == PhysicalAddr(-1)) {
@@ -3181,22 +3258,33 @@ std::expected<size_t, Error> BackingMemory::accessRange(uintptr_t offset, size_t
 	if(offset >= backingMemoryLength)
 		return std::unexpected{Error::fault};
 
+	// Nodes for _lockSlot(), allocated outside of the mutex.
+	ManagedSpace::SlotStateTree::magazine slotNodes{
+			AccountAllocator{_managed->hierarchy->controller()}};
+
 	ManagedSpace::ManagedPage *pit;
 	PhysicalAddr physical;
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&_managed->mutex);
+	while(true) {
+		{
+			auto irqLock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&_managed->mutex);
 
-		pit = _managed->findPage(index);
-		if(!pit || (_managed->isSwapSpace && !_managed->isHandedToManager(pit))
-				|| pit->physical == PhysicalAddr(-1))
-			return 0;
-		if(_managed->isSwapSpace) {
-			_managed->_lockSlot(pit);
-		}else{
-			_managed->lockPage(pit);
+			pit = _managed->findPage(index);
+			if(!pit || (_managed->isSwapSpace && !_managed->isHandedToManager(pit))
+					|| pit->physical == PhysicalAddr(-1))
+				return 0;
+			bool locked = true;
+			if(_managed->isSwapSpace) {
+				locked = _managed->_lockSlot(slotNodes, pit);
+			}else{
+				_managed->lockPage(pit);
+			}
+			if(locked) {
+				physical = pit->physical;
+				break;
+			}
 		}
-		physical = pit->physical;
+		slotNodes.refill();
 	}
 
 	auto chunk = frg::min(size, kPageSize - misalign);
@@ -3233,35 +3321,48 @@ BackingMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 					PhysicalKind::evictable);
 	}};
 
+	// Nodes to insert the page, allocated outside of the mutex.
+	ManagedSpace::PageTree::magazine pageNodes{AccountAllocator{_managed->hierarchy->controller()}};
+
 	while(true) {
 		{
 			auto irqLock = frg::guard(&irqMutex());
 			auto lock = frg::guard(&_managed->mutex);
 
 			// On swap spaces, the daemon may only access pages while it serves their transactions.
-			auto pit = _managed->isSwapSpace
-					? _managed->findPage(index)
-					: _managed->findOrInsertPage(index);
-			if(!pit || (_managed->isSwapSpace && !_managed->isHandedToManager(pit)))
-				co_return Error::fault;
-
-			if(pit->transactionState == ManagedSpace::TxState::performReclaim) {
-				pit->transactionState = ManagedSpace::TxState::avertReclaim;
-			} else if(pit->transactionState == ManagedSpace::TxState::performDiscard) {
-				pit->transactionState = ManagedSpace::TxState::avertDiscard;
+			ManagedSpace::ManagedPage *pit;
+			if(_managed->isSwapSpace) {
+				pit = _managed->findPage(index);
+				if(!pit || !_managed->isHandedToManager(pit))
+					co_return Error::fault;
+			}else{
+				pit = _managed->findOrInsertPage(pageNodes, index);
 			}
 
-			if(pit->physical != PhysicalAddr(-1))
-				co_return kPageSize - misalign;
-			// The daemon only reaches pages in transactions, which always have a frame.
-			assert(!_managed->isSwapSpace);
+			// Without pit, the insertion lacks nodes; a page that is inserted lacks a frame as well.
+			if(pit) {
+				if(pit->transactionState == ManagedSpace::TxState::performReclaim) {
+					pit->transactionState = ManagedSpace::TxState::avertReclaim;
+				} else if(pit->transactionState == ManagedSpace::TxState::performDiscard) {
+					pit->transactionState = ManagedSpace::TxState::avertDiscard;
+				}
 
-			if(freshPhysical != PhysicalAddr(-1)) {
-				_managed->attachFrame(pit, freshPhysical);
-				freshPhysical = PhysicalAddr(-1);
-				co_return kPageSize - misalign;
+				if(pit->physical != PhysicalAddr(-1))
+					co_return kPageSize - misalign;
+				// The daemon only reaches pages in transactions, which always have a frame.
+				assert(!_managed->isSwapSpace);
+
+				if(freshPhysical != PhysicalAddr(-1)) {
+					_managed->attachFrame(pit, freshPhysical);
+					freshPhysical = PhysicalAddr(-1);
+					co_return kPageSize - misalign;
+				}
 			}
 		}
+
+		pageNodes.refill();
+		if(freshPhysical != PhysicalAddr(-1))
+			continue;
 
 		// Faulting threads attach frames before they request initialization (see initializePage()),
 		// so this is only reached if the manager touches pages outside of initialization.
@@ -3723,12 +3824,16 @@ FrontalMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 		}
 	}};
 
+	// Nodes to insert pages, allocated outside of the mutex.
+	ManagedSpace::PageTree::magazine pageNodes{AccountAllocator{_managed->hierarchy->controller()}};
+
 	bool retriedReadahead = false;
 	while(true) {
 		ManageList pendingManagement;
 		frg::intrusive_shared_ptr<ManagedSpace::TransactionMonitor, Allocator> fetchMonitor;
 		ManagedSpace::ReadaheadFrames readaheadFrames{
-			.physicals{readaheadPhysicals.data(), numReadaheadPhysicals}
+			.physicals{readaheadPhysicals.data(), numReadaheadPhysicals},
+			.nodes{pageNodes}
 		};
 		{
 			auto irq_lock = frg::guard(&irqMutex());
@@ -3737,18 +3842,20 @@ FrontalMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 			if(index >= _managed->numPages)
 				co_return Error::fault;
 
-			// Try the fast-paths first.
-			auto pit = _managed->findOrInsertPage(index);
-			assert(pit);
-			if(_managed->touchPresentPage(pit))
-				co_return kPageSize - misalign;
+			// Without pit, the insertion lacks nodes; a page that is inserted lacks a frame as well.
+			auto pit = _managed->findOrInsertPage(pageNodes, index);
+			if(pit) {
+				// Try the fast-paths first.
+				if(_managed->touchPresentPage(pit))
+					co_return kPageSize - misalign;
 
-			// We have to take the slow-path, i.e., perform the fetch asynchronously.
-			auto monitorOutcome = _managed->initializePage(pit, flags, freshPhysical,
-					&readaheadFrames, pendingManagement);
-			if(!monitorOutcome)
-				co_return monitorOutcome.error();
-			fetchMonitor = std::move(*monitorOutcome);
+				// We have to take the slow-path, i.e., perform the fetch asynchronously.
+				auto monitorOutcome = _managed->initializePage(pit, flags, freshPhysical,
+						&readaheadFrames, pendingManagement);
+				if(!monitorOutcome)
+					co_return monitorOutcome.error();
+				fetchMonitor = std::move(*monitorOutcome);
+			}
 		}
 
 		if(fetchMonitor) {
@@ -3760,9 +3867,8 @@ FrontalMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 				co_return kPageSize - misalign;
 			}
 			retriedReadahead = true;
-		}else{
+		}else if(freshPhysical == PhysicalAddr(-1)) {
 			// initializePage() needs a frame, allocate one without the mutex held and retry.
-			assert(freshPhysical == PhysicalAddr(-1));
 			auto physicalOutcome = co_await chargeAndAllocate(_managed->hierarchy.get(),
 					PhysicalKind::evictable, flags, ct);
 			if(!physicalOutcome)
@@ -3771,6 +3877,7 @@ FrontalMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 			PageAccessor accessor{freshPhysical};
 			memset(accessor.get(), 0, kPageSize);
 		}
+		pageNodes.refill();
 
 		// Drop the entries that initializePage() attached, then allocate the missing frames.
 		// Readahead is best effort, so its frames do not wait for memory.
@@ -3838,15 +3945,21 @@ SwappableMemory::~SwappableMemory() {
 	}
 }
 
-ManagedSpace::ManagedPage *SwappableMemory::_translate(uint64_t index) {
+std::expected<ManagedSpace::ManagedPage *, Error>
+SwappableMemory::_translate(TableTree::magazine &nodes, uint64_t index) {
 	auto tit = _table.find(index);
 	if(tit)
 		return *tit;
 
+	// Make sure that the insertion below does not fail after the page is allocated.
+	if(!_table.ensure_leaf(nodes, index))
+		return nullptr;
+
 	auto pit = _space->allocatePage();
 	if(!pit)
-		return nullptr;
-	_table.insert(index, pit);
+		return std::unexpected{Error::noMemory};
+	auto entry = _table.insert(nodes, index, pit);
+	assert(entry);
 	_hierarchy->chargeSwap(kPageSize);
 	return pit;
 }
@@ -3875,28 +3988,43 @@ coroutine<frg::expected<Error>> SwappableMemory::resize(size_t newSize) {
 }
 
 Error SwappableMemory::lockRange(uintptr_t offset, size_t size) {
+	TableTree::magazine tableNodes{AccountAllocator{_hierarchy->controller()}};
+
 	bool raiseDiscard = false;
 	Error result = Error::success;
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&_space->mutex);
+	uintptr_t locked = 0;
+	while(true) {
+		{
+			auto irqLock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&_space->mutex);
 
-		if(offset > _length || size > _length - offset)
-			return Error::bufferTooSmall;
-		// Cannot fail: the range is within _length.
-		auto pages = pagesCovering(offset, size);
-		assert(pages);
+			// resize() never shrinks, so this only fails before any page is locked.
+			if(offset > _length || size > _length - offset)
+				return Error::bufferTooSmall;
+			// Cannot fail: the range is within _length.
+			auto pages = pagesCovering(offset, size);
+			assert(pages);
 
-		for(auto index = pages->first; index < pages->end; index++) {
-			auto page = _translate(index);
-			if(!page) {
-				// The page cannot be allocated, unwind the locks we already took.
-				_unlockPagesLocked({pages->first, index}, raiseDiscard);
-				result = Error::noMemory;
-				break;
+			for(; pages->first + locked < pages->end; locked++) {
+				auto index = pages->first + locked;
+				auto translateOutcome = _translate(tableNodes, index);
+				if(!translateOutcome) {
+					// The page cannot be allocated, unwind the locks we already took.
+					_unlockPagesLocked({pages->first, index}, raiseDiscard);
+					result = translateOutcome.error();
+					break;
+				}
+				auto page = *translateOutcome;
+				if(!page)
+					break;
+				_space->lockPage(page);
 			}
-			_space->lockPage(page);
+			if(pages->first + locked >= pages->end || result != Error::success)
+				break;
 		}
+
+		// _translate() lacks nodes; allocate them without the mutex held and resume.
+		tableNodes.refill();
 	}
 	if(raiseDiscard)
 		_space->_discardEvent.raise();
@@ -3985,6 +4113,9 @@ SwappableMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 					PhysicalKind::evictable);
 	}};
 
+	// Nodes for _translate(), allocated outside of the mutex.
+	TableTree::magazine tableNodes{AccountAllocator{_hierarchy->controller()}};
+
 	while(true) {
 		ManageList pendingManagement;
 		frg::intrusive_shared_ptr<ManagedSpace::TransactionMonitor, Allocator> fetchMonitor;
@@ -3995,34 +4126,38 @@ SwappableMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 			if(index >= (_length >> kPageShift))
 				co_return Error::fault;
 
-			auto pit = _translate(index);
-			if(!pit)
-				co_return Error::noMemory;
+			auto translateOutcome = _translate(tableNodes, index);
+			if(!translateOutcome)
+				co_return translateOutcome.error();
 
-			if(_space->touchPresentPage(pit))
-				co_return kPageSize - misalign;
-
-			if(!pit->swapCopyValid) {
-				// The page is logically all-zero - zero-fill it synchronously.
-				assert(pit->transactionState == ManagedSpace::TxState::none);
-				if(freshPhysical != PhysicalAddr(-1)) {
-					// A clean install neither wakes the drain nor expedites writeback.
-					bool raiseDirty = false;
-					bool raiseExpedite = false;
-					_space->installPage(pit, freshPhysical, false, 0, raiseDirty, raiseExpedite);
-					assert(!raiseDirty && !raiseExpedite);
-					freshPhysical = PhysicalAddr(-1);
+			// Without pit, the insertion lacks nodes; a page that is inserted lacks a frame as well.
+			auto pit = *translateOutcome;
+			if(pit) {
+				if(_space->touchPresentPage(pit))
 					co_return kPageSize - misalign;
+
+				if(!pit->swapCopyValid) {
+					// The page is logically all-zero - zero-fill it synchronously.
+					assert(pit->transactionState == ManagedSpace::TxState::none);
+					if(freshPhysical != PhysicalAddr(-1)) {
+						// A clean install neither wakes the drain nor expedites writeback.
+						bool raiseDirty = false;
+						bool raiseExpedite = false;
+						_space->installPage(pit, freshPhysical, false, 0, raiseDirty, raiseExpedite);
+						assert(!raiseDirty && !raiseExpedite);
+						freshPhysical = PhysicalAddr(-1);
+						co_return kPageSize - misalign;
+					}
+					// ... no frame at hand, allocate one below without the mutex held and retry.
+				}else{
+					// The page is swapped out, read it back via the manage protocol.
+					// Without a fetch monitor, initializePage() needs a frame; allocate one below.
+					auto monitorOutcome = _space->initializePage(pit, flags, freshPhysical, nullptr,
+							pendingManagement);
+					if(!monitorOutcome)
+						co_return monitorOutcome.error();
+					fetchMonitor = std::move(*monitorOutcome);
 				}
-				// ... no frame at hand, allocate one below without the mutex held and retry.
-			}else{
-				// The page is swapped out, read it back via the manage protocol.
-				// Without a fetch monitor, initializePage() needs a frame; allocate one below.
-				auto monitorOutcome = _space->initializePage(pit, flags, freshPhysical, nullptr,
-						pendingManagement);
-				if(!monitorOutcome)
-					co_return monitorOutcome.error();
-				fetchMonitor = std::move(*monitorOutcome);
 			}
 		}
 
@@ -4033,7 +4168,10 @@ SwappableMemory::touchRange(uintptr_t offset, size_t, FetchFlags flags,
 			co_return kPageSize - misalign;
 		}
 
-		assert(freshPhysical == PhysicalAddr(-1));
+		tableNodes.refill();
+		if(freshPhysical != PhysicalAddr(-1))
+			continue;
+
 		auto physicalOutcome = co_await chargeAndAllocate(_space->hierarchy.get(),
 				PhysicalKind::evictable, flags, ct);
 		if(!physicalOutcome)
@@ -4443,50 +4581,94 @@ coroutine<frg::expected<Error, smarter::shared_ptr<MemoryView>>> CopyOnWriteMemo
 	//       see intermediate states (e.g., pages that are already removed from _ownedPages
 	//       but that are not available in _sharedPages yet).
 
-	{
-		auto irqLock = frg::guard(&irqMutex());
-		auto lock = frg::guard(&_mutex);
+	// Nodes for the insertions into _sharedPages (of this view and of the forked view).
+	// They are allocated while the mutex is dropped.
+	CowTree::magazine nodes{*kernelAlloc};
 
-		// Create a new mapping in the forked space.
-		forked = allocate_rcu_shared<CopyOnWriteMemory>(*kernelAlloc, CtorToken{},
-				std::move(hierarchy), _space, _view, _viewOffset, _length);
-		forked->selfPtr = forked;
+	// Offsets up to which the pages are prepared and inspected, respectively.
+	size_t preparedPg = 0;
+	size_t inspectedPg = 0;
+	while(true) {
+		{
+			auto irqLock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&_mutex);
 
-		// Inspect all copied pages owned by the original mapping.
-		// To correctly handle locked pages, we share only non-locked pages
-		// between the original and the forked mapping.
-		for(size_t pg = 0; pg < _length; pg += kPageSize) {
-			auto it = _ownedPages.find(pg >> kPageShift);
-			smarter::shared_ptr<CowPage> page;
-			if(it)
-				page = *it;
-
-			// Pages without a published copy (null or inProgress) still have the content
-			// of their source, i.e., the shared page (if any) or the root view.
-			if(!page || page->state != CowState::hasCopy) {
-				if(auto sharedIt = _sharedPages.find(pg >> kPageShift); sharedIt) {
-					auto sharedPage = *sharedIt;
-					assert(sharedPage->state == CowState::hasCopy);
-					auto newIt = forked->_sharedPages.insert(pg >> kPageShift);
-					*newIt = sharedPage;
-					++numSharedPages;
-				}
-				continue;
+			// Create a new mapping in the forked space.
+			if(!forked) {
+				forked = allocate_rcu_shared<CopyOnWriteMemory>(*kernelAlloc, CtorToken{},
+						std::move(hierarchy), _space, _view, _viewOffset, _length);
+				forked->selfPtr = forked;
 			}
 
-			if(page->lockCount /*|| disableCow */) {
-				// The page is locked. We *need* to keep it in the old address space.
-				lockedCopies.push(frg::make_tuple(pg, page));
-			}else{
-				// Sharing the page shares its content (frame or swap page) with the child.
-				_ownedPages.erase(pg >> kPageShift);
-				auto sharedIt = _sharedPages.insert(pg >> kPageShift);
-				*sharedIt = page;
-				auto newIt = forked->_sharedPages.insert(pg >> kPageShift);
-				*newIt = page;
-				++numSharedPages;
+			// Prepare the insertions of the loop below before sharing the first page,
+			// such that dropping the mutex for nodes does not expose a partially forked view.
+			for(; preparedPg < _length; preparedPg += kPageSize) {
+				auto index = preparedPg >> kPageShift;
+				auto it = _ownedPages.find(index);
+				auto page = it ? it->get() : nullptr;
+				if(!page || page->state != CowState::hasCopy) {
+					if(_sharedPages.find(index) && !forked->_sharedPages.ensure_leaf(nodes, index))
+						break;
+				}else if(!page->lockCount) {
+					if(!_sharedPages.ensure_leaf(nodes, index)
+							|| !forked->_sharedPages.ensure_leaf(nodes, index))
+						break;
+				}
+			}
+
+			if(preparedPg >= _length) {
+				// Inspect all copied pages owned by the original mapping.
+				// To correctly handle locked pages, we share only non-locked pages
+				// between the original and the forked mapping.
+				// Insertions only lack nodes here if pages were copied since they were prepared.
+				for(; inspectedPg < _length; inspectedPg += kPageSize) {
+					auto pg = inspectedPg;
+					auto it = _ownedPages.find(pg >> kPageShift);
+					smarter::shared_ptr<CowPage> page;
+					if(it)
+						page = *it;
+
+					// Pages without a published copy (null or inProgress) still have the content
+					// of their source, i.e., the shared page (if any) or the root view.
+					if(!page || page->state != CowState::hasCopy) {
+						if(auto sharedIt = _sharedPages.find(pg >> kPageShift); sharedIt) {
+							auto sharedPage = *sharedIt;
+							assert(sharedPage->state == CowState::hasCopy);
+							auto newIt = forked->_sharedPages.insert(nodes, pg >> kPageShift);
+							if(!newIt)
+								break;
+							*newIt = sharedPage;
+							++numSharedPages;
+						}
+						continue;
+					}
+
+					if(page->lockCount /*|| disableCow */) {
+						// The page is locked. We *need* to keep it in the old address space.
+						lockedCopies.push(frg::make_tuple(pg, page));
+					}else{
+						// Both insertions need to succeed before the page is moved.
+						auto newIt = forked->_sharedPages.insert(nodes, pg >> kPageShift);
+						if(!newIt)
+							break;
+						auto sharedIt = _sharedPages.insert(nodes, pg >> kPageShift);
+						if(!sharedIt) {
+							forked->_sharedPages.erase(pg >> kPageShift);
+							break;
+						}
+						// Sharing the page shares its content (frame or swap page) with the child.
+						_ownedPages.erase(pg >> kPageShift);
+						*sharedIt = page;
+						*newIt = page;
+						++numSharedPages;
+					}
+				}
+				if(inspectedPg >= _length)
+					break;
 			}
 		}
+
+		nodes.refill();
 	}
 
 	// Charge the memory to the forked memory view.
@@ -4550,23 +4732,35 @@ Error CopyOnWriteMemory::lockRange(uintptr_t offset, size_t size) {
 	auto pages = pagesCovering(offset, size);
 	assert(pages);
 
-	auto irqLock = frg::guard(&irqMutex());
-	auto lock = frg::guard(&_mutex);
+	CowTree::magazine nodes{*kernelAlloc};
 
-	for(auto index = pages->first; index < pages->end; index++) {
-		auto it = _ownedPages.find(index);
-		if(it) {
-			auto page = *it;
-			_lockPage(page.get());
-		}else{
-			auto cowPage = smarter::allocate_shared<CowPage>(*kernelAlloc);
-			cowPage->lockCount = 1;
-			it = _ownedPages.insert(index);
-			*it = cowPage;
+	auto index = pages->first;
+	while(true) {
+		{
+			auto irqLock = frg::guard(&irqMutex());
+			auto lock = frg::guard(&_mutex);
+
+			for(; index < pages->end; index++) {
+				auto it = _ownedPages.find(index);
+				if(it) {
+					auto page = *it;
+					_lockPage(page.get());
+				}else{
+					it = _ownedPages.insert(nodes, index);
+					if(!it)
+						break;
+					auto cowPage = smarter::allocate_shared<CowPage>(*kernelAlloc);
+					cowPage->lockCount = 1;
+					*it = cowPage;
+				}
+			}
+			if(index >= pages->end)
+				return Error::success;
 		}
-	}
 
-	return Error::success;
+		// The loop above lacks nodes; allocate them without the mutex held and resume.
+		nodes.refill();
+	}
 }
 
 void CopyOnWriteMemory::unlockRange(uintptr_t offset, size_t size) {
@@ -4726,7 +4920,12 @@ CopyOnWriteMemory::touchRange(uintptr_t offset, size_t sizeHint, FetchFlags flag
 
 	auto misalign = offset & (kPageSize - 1);
 
+	CowTree::magazine nodes{*kernelAlloc};
+
 	while(true) {
+		// Allocates the nodes that the previous iteration lacked (if any) outside of the mutex.
+		nodes.refill();
+
 		smarter::shared_ptr<CowPage> cowPage;
 		smarter::shared_ptr<CowPage> sharedPage;
 		// Note: the passthrough cases here have to match peekRange() since
@@ -4758,9 +4957,11 @@ CopyOnWriteMemory::touchRange(uintptr_t offset, size_t sizeHint, FetchFlags flag
 					passthrough = true;
 				} else {
 					// Otherwise we need to copy from a shared page or from the root view.
+					cowIt = _ownedPages.insert(nodes, offset >> kPageShift);
+					if(!cowIt)
+						continue;
 					cowPage = smarter::allocate_shared<CowPage>(*kernelAlloc);
 					cowPage->state = CowState::inProgress;
-					cowIt = _ownedPages.insert(offset >> kPageShift);
 					*cowIt = cowPage;
 				}
 			}
@@ -4931,8 +5132,11 @@ CopyOnWriteMemory::_allocateCopy(FetchFlags flags, async::cancellation_token ct)
 		co_return co_await chargeAndAllocate(_space->hierarchy.get(), PhysicalKind::evictable,
 				flags, ct);
 	// Non-swappable CopyOnWriteMemory only needs the charge in tryChargePages_().
-	co_return co_await physicalAllocator->allocateAwaitable(
+	auto physical = co_await physicalAllocator->allocateAwaitable(
 			userAllocationPolicy(_hierarchy.get(), flags), PhysicalKind::pinned, ct);
+	if(physical)
+		globalPfnDb().prepare(*physical, kPageSize);
+	co_return physical;
 }
 
 void CopyOnWriteMemory::_freeCopy(PhysicalAddr physical) {

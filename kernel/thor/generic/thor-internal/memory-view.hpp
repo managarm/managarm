@@ -791,10 +791,12 @@ public:
 private:
 	frg::ticket_spinlock _mutex;
 
+	using ChunkTree = frg::rcu_radixtree<PhysicalAddr, AccountAllocator, RcuPolicy>;
+
 	// Kept alive by the HierarchyAllocator that allocated this AllocatedMemory.
 	smarter::borrowed_ptr<Hierarchy> _hierarchy;
 	// Maps chunk indices to the physical addresses of chunks that are already allocated.
-	frg::rcu_radixtree<PhysicalAddr, AccountAllocator, RcuPolicy> _physicalChunks;
+	ChunkTree _physicalChunks;
 	size_t _length;
 	int _addressBits;
 	size_t _chunkSize, _chunkAlign;
@@ -964,6 +966,9 @@ struct ManagedSpace : CacheBundle {
 		uint8_t attachedMonitors{0};
 	};
 
+	using PageTree = frg::rcu_radixtree<ManagedPage *, AccountAllocator, RcuPolicy>;
+	using SlotStateTree = frg::rcu_radixtree<SlotState, AccountAllocator, RcuPolicy>;
+
 	static std::expected<smarter::shared_ptr<ManagedSpace>, Error> create(
 			smarter::shared_ptr<Hierarchy> hierarchy, size_t length, bool readahead);
 
@@ -977,10 +982,17 @@ struct ManagedSpace : CacheBundle {
 	void decrementUses(CachePage *page) override;
 	void markDirty(CachePage *page) override;
 
+	enum class ClaimOutcome {
+		claimed,
+		// The page stays on _dirtyList until a slot becomes available.
+		noSlot,
+		// The magazine lacks the nodes to index the page; the caller refills it outside of mutex and retries.
+		noNodes
+	};
+
 	// Called under mutex before a dirty page transitions to writeback.
 	// Ensures that the page holds a slot of the backing store.
-	// Returning false leaves the page on _dirtyList until a slot becomes available.
-	virtual bool claimSlot(ManagedPage *page);
+	virtual ClaimOutcome claimSlot(PageTree::magazine &nodes, ManagedPage *page);
 
 	// Releases the page's slot (if it holds one) since its disk copy became stale.
 	// Unblocks the drain coroutine if a slot was released; the caller raises _dirtyEvent.
@@ -1078,8 +1090,10 @@ struct ManagedSpace : CacheBundle {
 
 	// Lock the page's slot for the swap daemon (instead of lockPage()/unlockPage()).
 	// The page must be handed to the manager (see isHandedToManager()) when it is locked.
+	// _lockSlot() returns false (without locking) if the magazine lacks the nodes for the slot's state;
+	// callers refill it outside of mutex and retry.
 	// Must be called under mutex.
-	void _lockSlot(ManagedPage *page);
+	bool _lockSlot(SlotStateTree::magazine &nodes, ManagedPage *page);
 	void _unlockSlot(ManagedPage *page);
 	// Must be called outside of locks.
 	void _unlockSlotAndRaise(ManagedPage *page, bool dirty);
@@ -1133,10 +1147,12 @@ struct ManagedSpace : CacheBundle {
 	// Must be called under mutex.
 	bool touchPresentPage(ManagedPage *page);
 
-	// Frames that the faulting thread provides for readahead.
+	// Frames (and nodes of the page tree) that the faulting thread provides for readahead.
 	struct ReadaheadFrames {
 		// initializePage() resets the entries that it attaches to -1.
 		std::span<PhysicalAddr> physicals;
+		// initializePage() skips pages that it cannot insert with these nodes.
+		PageTree::magazine &nodes;
 		// Set by initializePage() to the number of frames that readahead needs beyond physicals.
 		size_t missing = 0;
 	};
@@ -1167,8 +1183,10 @@ struct ManagedSpace : CacheBundle {
 	// Must be called under mutex.
 	ManagedPage *findPage(uint64_t index);
 	// Returns the page with the given identity, creating a fresh one if there is none.
+	// Returns null if the magazine lacks the nodes to insert the page;
+	// callers refill it outside of mutex and retry.
 	// Must be called under mutex.
-	ManagedPage *findOrInsertPage(uint64_t index);
+	ManagedPage *findOrInsertPage(PageTree::magazine &nodes, uint64_t index);
 	// Whether the page is in an initialization or writeback transaction.
 	// On swap spaces, the daemon may only reach such pages through BackingMemory.
 	// Must be called under mutex.
@@ -1189,7 +1207,7 @@ struct ManagedSpace : CacheBundle {
 
 	// Heap-allocated page objects, indexed by identity. File-backed spaces own their pages;
 	// on swap spaces, the attached views own them and only pages that hold a slot are indexed.
-	frg::rcu_radixtree<ManagedPage *, AccountAllocator, RcuPolicy> pages;
+	PageTree pages;
 
 	size_t numPages;
 	bool readahead;
@@ -1223,7 +1241,7 @@ struct ManagedSpace : CacheBundle {
 
 	// See SlotState. Only used on swap spaces.
 	// Protected by mutex.
-	frg::rcu_radixtree<SlotState, AccountAllocator, RcuPolicy> _slotStates;
+	SlotStateTree _slotStates;
 
 	ManageList _managementQueue;
 
@@ -1277,7 +1295,7 @@ struct SwapSpace final : ManagedSpace, RcuProtected {
 	SwapSpace(smarter::borrowed_ptr<Hierarchy> hierarchy);
 	~SwapSpace();
 
-	bool claimSlot(ManagedPage *page) override;
+	ClaimOutcome claimSlot(PageTree::magazine &nodes, ManagedPage *page) override;
 	void _releaseSlot(ManagedPage *page) override;
 	void _pageDiscarded(ManagedPage *page, bool &raiseDirty) override;
 
@@ -1447,10 +1465,15 @@ public:
 	smarter::borrowed_ptr<SwappableMemory> selfPtr;
 
 private:
+	using TableTree = frg::rcu_radixtree<ManagedSpace::ManagedPage *, AccountAllocator, RcuPolicy>;
+
 	// Returns the swap page backing the given view page index, allocating one on demand.
-	// Returns null if SwapSpace::allocatePage() does.
+	// Returns null if the magazine lacks the nodes to insert the page into _table;
+	// callers refill it outside of the mutex and retry.
+	// Fails with Error::noMemory if SwapSpace::allocatePage() returns null.
 	// Must be called under the SwapSpace mutex.
-	ManagedSpace::ManagedPage *_translate(uint64_t index);
+	std::expected<ManagedSpace::ManagedPage *, Error> _translate(TableTree::magazine &nodes,
+			uint64_t index);
 
 	// Unlock counterpart of lockRange().
 	// Must be called under the SwapSpace mutex.
@@ -1462,7 +1485,7 @@ private:
 	size_t _length;
 
 	// Maps page index -> swap page. The swap pages are owned by _space.
-	frg::rcu_radixtree<ManagedSpace::ManagedPage *, AccountAllocator, RcuPolicy> _table;
+	TableTree _table;
 };
 
 struct IndirectMemory final : MemoryView {
@@ -1637,6 +1660,8 @@ private:
 			smarter::shared_ptr<CowPage> cowPage, smarter::shared_ptr<CowPage> sharedPage,
 			FetchFlags flags, async::cancellation_token ct);
 
+	using CowTree = frg::rcu_radixtree<smarter::shared_ptr<CowPage>, KernelAlloc, RcuPolicy>;
+
 	frg::ticket_spinlock _mutex;
 
 	smarter::shared_ptr<Hierarchy> _hierarchy;
@@ -1650,8 +1675,8 @@ private:
 	size_t _chargedPages{0};
 	// Swap space that backs private copies, null if the view is not swappable.
 	smarter::shared_ptr<SwapSpace> _space;
-	frg::rcu_radixtree<smarter::shared_ptr<CowPage>, KernelAlloc, RcuPolicy> _ownedPages;
-	frg::rcu_radixtree<smarter::shared_ptr<CowPage>, KernelAlloc, RcuPolicy> _sharedPages;
+	CowTree _ownedPages;
+	CowTree _sharedPages;
 	async::recurring_event _copyEvent;
 };
 
