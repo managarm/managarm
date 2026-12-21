@@ -208,9 +208,7 @@ public:
 		std::optional<timeval> timeout;
 		{
 			std::lock_guard lock{unSocketMutex};
-			auto rf = remote();
-			if(socktype_ == SOCK_STREAM && _recvQueue.empty() && (_currentState == State::remoteShutDown
-					|| (rf && rf->shutdownFlags_ & shutdownWrite)))
+			if(socktype_ == SOCK_STREAM && _recvQueue.empty() && _currentState == State::remoteShutDown)
 				co_return std::unexpected{Error::eof};
 			if(socktype_ == SOCK_STREAM && _currentState != State::connected && _currentState != State::remoteShutDown)
 				co_return std::unexpected{Error::notConnected};
@@ -245,14 +243,18 @@ public:
 						_recvQueue.pop_front();
 					}
 				}else{
+					if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
+						co_return std::unexpected{Error::eof};
+
+					// Also set when the peer shut down writing.
+					if(shutdownFlags_ & shutdownRead)
+						co_return std::unexpected{Error::eof};
+
 					if(nonBlock_) {
 						if(logSockets)
 							std::cout << "posix: UNIX socket would block" << std::endl;
 						co_return std::unexpected{Error::wouldBlock};
 					}
-
-					if(shutdownFlags_ & shutdownRead)
-						co_return std::unexpected{Error::eof};
 				}
 			}
 			if(length)
@@ -268,7 +270,7 @@ public:
 				},
 				async::lambda([&](async::cancellation_token c) -> async::result<void> {
 					co_await _waitWhile([&] {
-						return _recvQueue.empty();
+						return _recvWouldWait();
 					}, c);
 				}),
 				async::lambda([&](async::cancellation_token c) -> async::result<void> {
@@ -419,14 +421,15 @@ public:
 					if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
 						co_return protocols::fs::RecvData{{}, 0, 0, 0};
 
+					// Also set when the peer shut down writing.
+					if(shutdownFlags_ & shutdownRead)
+						co_return protocols::fs::RecvData{{}, 0, 0, 0};
+
 					if((flags & MSG_DONTWAIT) || nonBlock_) {
 						if(logSockets)
 							std::cout << "posix: UNIX socket would block" << std::endl;
 						co_return protocols::fs::Error::wouldBlock;
 					}
-
-					if(shutdownFlags_ & shutdownRead)
-						co_return protocols::fs::RecvData{{}, 0, 0, 0};
 				}
 			}
 			if(haveData)
@@ -437,7 +440,7 @@ public:
 				[&](async::cancellation_token c) { return raceTimeout(timeout, timedOut, c); },
 				[&](async::cancellation_token c) -> async::result<void> {
 					co_await _waitWhile([&] {
-						return _recvQueue.empty();
+						return _recvWouldWait();
 					}, c);
 				}
 			);
@@ -732,8 +735,8 @@ public:
 				if (_inSeq > past_seq)
 					edges |= EPOLLIN | EPOLLRDNORM;
 
-				if (shutdownFlags_ & shutdownRead)
-					edges |= EPOLLRDHUP;
+				if (_shutdownSeq > past_seq)
+					edges |= _shutdownPollEvents();
 			}
 
 			if (edges & mask)
@@ -763,8 +766,7 @@ public:
 		}
 		if(!_acceptQueue.empty() || !_recvQueue.empty())
 			events |= EPOLLIN | EPOLLRDNORM;
-		if(shutdownFlags_ & shutdownRead)
-			events |= EPOLLRDHUP;
+		events |= _shutdownPollEvents();
 
 		co_return PollStatusResult{_currentSeq, events};
 	}
@@ -1039,6 +1041,18 @@ private:
 		}
 	}
 
+	// Returns whether a receive has to wait: there is no data and no EOF to report.
+	// Must be called with unSocketMutex held.
+	bool _recvWouldWait() {
+		if(!_recvQueue.empty())
+			return false;
+		if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
+			return false;
+		if(shutdownFlags_ & shutdownRead)
+			return false;
+		return true;
+	}
+
 	// Returns the level-triggered poll events that concern writing.
 	// Must be called with unSocketMutex held.
 	int _writePollEvents() {
@@ -1051,6 +1065,18 @@ private:
 			return EPOLLERR;
 		// For now making sockets always writable is sufficient.
 		return EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+	}
+
+	// Like Linux, reads return EOF once reading is shut down, either by us or by the
+	// peer shutting down writing, and the connection hangs up once both directions are.
+	// Must be called with unSocketMutex held.
+	int _shutdownPollEvents() {
+		int events = 0;
+		if(shutdownFlags_ & shutdownRead)
+			events |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+		if((shutdownFlags_ & (shutdownRead | shutdownWrite)) == (shutdownRead | shutdownWrite))
+			events |= EPOLLHUP;
+		return events;
 	}
 
 	// Returns the peer, or null if there is none.
@@ -1069,28 +1095,51 @@ private:
 public:
 
 	async::result<protocols::fs::Error> shutdown(int how) override {
+		smarter::shared_ptr<OpenFile> peer;
 		{
 			std::lock_guard lock{unSocketMutex};
 			if(_currentState != State::connected)
 				co_return protocols::fs::Error::notConnected;
 
+			int flags;
 			if(how == SHUT_RD) {
-				shutdownFlags_ |= shutdownRead;
+				flags = shutdownRead;
 			} else if(how == SHUT_WR) {
-				shutdownFlags_ |= shutdownWrite;
+				flags = shutdownWrite;
 			} else if(how == SHUT_RDWR) {
-				shutdownFlags_ |= shutdownRead | shutdownWrite;
+				flags = shutdownRead | shutdownWrite;
 			} else {
 				std::println("posix: unexpected how={} for un-socket shutdown", how);
 				co_return protocols::fs::Error::illegalArguments;
 			}
 
-			// pollWait() reports EPOLLRDHUP from the flags but only waits on the sequence.
-			if(shutdownFlags_ & shutdownRead)
-				++_currentSeq;
+			if((shutdownFlags_ | flags) != shutdownFlags_) {
+				shutdownFlags_ |= flags;
+				_shutdownSeq = ++_currentSeq;
+			}
+
+			// Like Linux, shutting down one direction of a connection also shuts down
+			// the opposite direction on the peer: it reads EOF once we stop writing,
+			// and its writes fail with EPIPE once we stop reading.
+			if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
+				if(auto rf = remote(); rf && rf->remote().get() == this) {
+					int peerFlags = 0;
+					if(flags & shutdownRead)
+						peerFlags |= shutdownWrite;
+					if(flags & shutdownWrite)
+						peerFlags |= shutdownRead;
+					if((rf->shutdownFlags_ | peerFlags) != rf->shutdownFlags_) {
+						rf->shutdownFlags_ |= peerFlags;
+						rf->_shutdownSeq = ++rf->_currentSeq;
+						peer = std::move(rf);
+					}
+				}
+			}
 		}
 
 		_statusBell.raise();
+		if(peer)
+			peer->_statusBell.raise();
 
 		co_return protocols::fs::Error::none;
 	}
@@ -1358,6 +1407,9 @@ private:
 	uint64_t _outSeq = 0;
 	// Protected by unSocketMutex.
 	uint64_t _errSeq = 0;
+	// Sequence number of the last change to shutdownFlags_.
+	// Protected by unSocketMutex.
+	uint64_t _shutdownSeq = 0;
 
 	// Connections that are established but not accepted yet.
 	// Protected by unSocketMutex.
