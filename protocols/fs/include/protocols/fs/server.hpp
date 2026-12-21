@@ -218,7 +218,8 @@ struct FileOperations {
 	async::result<void> (*setFileFlags)(void *object, int flags) = nullptr;
 	async::result<RecvResult> (*recvMsg)(void *object, helix_ng::CredentialsView creds,
 			uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len) = nullptr;
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation) = nullptr;
 	async::result<frg::expected<protocols::fs::Error, size_t>> (*sendMsg)(void *object, helix_ng::CredentialsView creds,
 			uint32_t flags, void *data, size_t len,
 			void *addr_buf, size_t addr_size,

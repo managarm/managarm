@@ -200,7 +200,8 @@ struct Ip4Socket {
 	static async::result<RecvResult> recvmsg(void *obj,
 			helix_ng::CredentialsView creds,
 			uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len) {
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation) {
 		(void) creds;
 		(void) flags;
 		(void) max_ctrl_len;
@@ -209,7 +210,9 @@ struct Ip4Socket {
 		using arch::endian;
 		auto self = static_cast<Ip4Socket *>(obj);
 		while (self->pqueue.empty()) {
-			co_await self->bell.async_wait();
+			// Prefer a packet that arrived over the cancellation.
+			if (!co_await self->bell.async_wait(cancellation) && self->pqueue.empty())
+				co_return Error::interrupted;
 		}
 		auto element = std::move(self->pqueue.front());
 		self->pqueue.pop();

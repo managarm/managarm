@@ -70,6 +70,7 @@ struct HandleFileRequest {
 	template <typename Message>
 	requires std::same_as<Message, managarm::fs::ReadRequest>
 			|| std::same_as<Message, managarm::fs::FilePollRequest>
+			|| std::same_as<Message, managarm::fs::RecvMsgRequest>
 			|| std::same_as<Message, managarm::fs::SendMsgRequest>
 	async::result<std::expected<void, DispatchError>>
 	admit(Message &req, helix::BorrowedDescriptor conversation, bragi::preamble preamble) {
@@ -755,18 +756,8 @@ struct HandleFileRequest {
 
 	async::result<std::expected<void, DispatchError>>
 	operator()(managarm::fs::RecvMsgRequest &&req, helix::BorrowedDescriptor conversation,
-			bragi::preamble preamble, smarter::shared_ptr<void> file,
+			bragi::preamble, smarter::shared_ptr<void> file,
 			const FileOperations *file_ops) {
-		id = preamble.id();
-		logBragiRequest(req);
-
-
-		auto [extract_creds] = co_await helix_ng::exchangeMsgs(
-			conversation,
-			helix_ng::extractCredentials()
-		);
-		FRG_CO_TRY(checkClientIpc(extract_creds.error()));
-
 		if(!file_ops->recvMsg) {
 			managarm::fs::SvrResponse resp;
 			resp.set_error(managarm::fs::Errors::ILLEGAL_OPERATION_TARGET);
@@ -787,10 +778,10 @@ struct HandleFileRequest {
 		addr.resize(req.addr_size());
 
 		auto result = co_await file_ops->recvMsg(file.get(),
-			extract_creds.credentials(), req.flags(),
+			creds, req.flags(),
 			buffer.data(), buffer.size(),
 			addr.data(), addr.size(),
-			req.ctrl_size());
+			req.ctrl_size(), cancelEvent);
 
 		managarm::fs::RecvMsgReply resp;
 

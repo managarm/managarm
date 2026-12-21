@@ -42,7 +42,8 @@ async::result<frg::expected<protocols::fs::Error, size_t>> NetlinkSocket::sockna
 
 async::result<protocols::fs::RecvResult> NetlinkSocket::recvMsg(void *obj,
 		helix_ng::CredentialsView creds, uint32_t flags, void *data,
-		size_t len, void *addr_buf, size_t addr_size, size_t max_ctrl_len) {
+		size_t len, void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+		async::cancellation_token cancellation) {
 	(void) creds;
 
 	auto *self = static_cast<NetlinkSocket *>(obj);
@@ -52,8 +53,11 @@ async::result<protocols::fs::RecvResult> NetlinkSocket::recvMsg(void *obj,
 	if(self->_recvQueue.empty() && (self->_nonBlock || (flags & MSG_DONTWAIT)))
 		co_return protocols::fs::Error::wouldBlock;
 
-	while(self->_recvQueue.empty())
-		co_await self->_statusBell.async_wait();
+	while(self->_recvQueue.empty()) {
+		// Prefer a packet that arrived over the cancellation.
+		if(!co_await self->_statusBell.async_wait(cancellation) && self->_recvQueue.empty())
+			co_return protocols::fs::Error::interrupted;
+	}
 
 	auto &packet = self->_recvQueue.front();
 

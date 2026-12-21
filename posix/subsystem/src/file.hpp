@@ -505,7 +505,7 @@ public:
 	ptRecvMsg(void *object, helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t len,
 			void *addr, size_t addr_len,
-			size_t max_ctrl_len);
+			size_t max_ctrl_len, async::cancellation_token cancellation);
 
 	static async::result<frg::expected<protocols::fs::Error, size_t>>
 	ptSendMsg(void *object, helix_ng::CredentialsView creds, uint32_t flags,
@@ -681,7 +681,8 @@ public:
 	virtual async::result<protocols::fs::RecvResult>
 		recvMsg(Process *process, uint32_t flags,
 			void *data, size_t max_length,
-			void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length);
+			void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length,
+			async::cancellation_token ct);
 
 	virtual async::result<frg::expected<protocols::fs::Error, size_t>>
 		sendMsg(Process *process, uint32_t flags,
@@ -815,7 +816,8 @@ public:
 	}
 
 	async::result<protocols::fs::RecvResult>
-	recvMsg(Process *, uint32_t, void *, size_t, void *, size_t, size_t) override {
+	recvMsg(Process *, uint32_t, void *, size_t, void *, size_t, size_t,
+			async::cancellation_token) override {
 		co_return protocols::fs::Error::badFileDescriptor;
 	}
 

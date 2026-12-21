@@ -37,7 +37,8 @@ struct RawSocket {
 
 	static async::result<protocols::fs::RecvResult> recvmsg(void *obj,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len);
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation);
 
 	static async::result<frg::expected<protocols::fs::Error>>
 			setSocketOption(void *object, int layer, int number, std::vector<char> optbuf);

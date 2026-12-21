@@ -36,7 +36,8 @@ public:
 
 	static async::result<protocols::fs::RecvResult> recvMsg(void *obj,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data,
-			size_t len, void *addr_buf, size_t addr_size, size_t max_ctrl_len);
+			size_t len, void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation);
 
 	static async::result<frg::expected<protocols::fs::Error, size_t>> sendMsg(void *obj,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t len,

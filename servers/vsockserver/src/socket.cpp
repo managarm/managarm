@@ -635,9 +635,9 @@ async::result<frg::expected<protocols::fs::Error, size_t>> Socket::write(void *o
 
 async::result<protocols::fs::RecvResult> Socket::recvMsg(void *object,
 		helix_ng::CredentialsView, uint32_t flags, void *data, size_t size,
-		void *addrPtr, size_t addrLength, size_t) {
+		void *addrPtr, size_t addrLength, size_t, async::cancellation_token cancellation) {
 	auto self = static_cast<Socket *>(object);
-	auto result = co_await self->receive_(flags, data, size, {});
+	auto result = co_await self->receive_(flags, data, size, cancellation);
 	if(!result)
 		co_return result.error();
 

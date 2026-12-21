@@ -335,7 +335,7 @@ public:
 
 	async::result<protocols::fs::RecvResult>
 	recvMsg(Process *process, uint32_t flags, void *data, size_t max_length,
-			void *, size_t, size_t max_ctrl_length) override {
+			void *, size_t, size_t max_ctrl_length, async::cancellation_token ct) override {
 		if((flags & ~(MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_TRUNC | MSG_PEEK))) {
 			std::cout << "posix: Unimplemented flag in un-socket " << std::hex << flags << std::dec << " for pid: " << process->pid() << std::endl;
 		}
@@ -435,6 +435,9 @@ public:
 			if(haveData)
 				break;
 
+			if(ct.is_cancellation_requested())
+				co_return protocols::fs::Error::interrupted;
+
 			bool timedOut = false;
 			co_await async::race_and_cancel(
 				[&](async::cancellation_token c) { return raceTimeout(timeout, timedOut, c); },
@@ -442,17 +445,24 @@ public:
 					co_await _waitWhile([&] {
 						return _recvWouldWait();
 					}, c);
-				}
+				},
+				async::lambda([&](async::cancellation_token c) -> async::result<void> {
+					co_await async::suspend_indefinitely(c, ct);
+				})
 			);
 
-			// Retry if a packet arrived, or if a concurrent reader took the packet
-			// that woke us up.
+			// Retry if a packet arrived, even if the wait was cancelled.
+			// Also retry if a concurrent reader took the packet that woke us up.
 			bool ready;
 			{
 				std::lock_guard lock{unSocketMutex};
 				ready = !_recvQueue.empty();
 			}
-			if(!ready && timedOut)
+			if(ready)
+				continue;
+			if(ct.is_cancellation_requested())
+				co_return protocols::fs::Error::interrupted;
+			if(timedOut)
 				co_return protocols::fs::Error::wouldBlock;
 		}
 

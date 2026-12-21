@@ -161,7 +161,8 @@ OpenFile::readSome(Process *, void *data, size_t max_length, async::cancellation
 
 async::result<protocols::fs::RecvResult>
 OpenFile::recvMsg(Process *, uint32_t flags, void *data, size_t max_length,
-		void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length) {
+		void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length,
+		async::cancellation_token ct) {
 	using namespace protocols::fs;
 	if(logSockets)
 		std::cout << "posix: Recv from socket \e[1;34m" << structName() << "\e[0m" << std::endl;
@@ -180,11 +181,14 @@ OpenFile::recvMsg(Process *, uint32_t flags, void *data, size_t max_length,
 
 	while(_recvQueue.empty()) {
 		lock.unlock();
-		co_await _statusBell.async_wait_if([&] {
+		auto waited = co_await _statusBell.async_wait_if([&] {
 			std::lock_guard guard{_mutex};
 			return _recvQueue.empty();
-		});
+		}, ct);
 		lock.lock();
+		// Like readSome(), prefer a packet that arrived over the cancellation.
+		if(!waited && _recvQueue.empty())
+			co_return RecvResult { protocols::fs::Error::interrupted };
 	}
 
 	// TODO: Truncate packets (for SOCK_DGRAM) here.

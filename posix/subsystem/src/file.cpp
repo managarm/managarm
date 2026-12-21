@@ -200,7 +200,7 @@ async::result<protocols::fs::RecvResult>
 File::ptRecvMsg(void *object, helix_ng::CredentialsView creds, uint32_t flags,
 		void *data, size_t len,
 		void *addr, size_t addr_len,
-		size_t max_ctrl_len) {
+		size_t max_ctrl_len, async::cancellation_token cancellation) {
 	auto self = static_cast<File *>(object);
 	auto maybeProcess = findProcessWithCredentials(creds);
 	if(!maybeProcess) {
@@ -210,7 +210,7 @@ File::ptRecvMsg(void *object, helix_ng::CredentialsView creds, uint32_t flags,
 	co_return co_await self->recvMsg(maybeProcess->get(), flags,
 			data, len,
 			addr, addr_len,
-			max_ctrl_len);
+			max_ctrl_len, cancellation);
 }
 
 async::result<frg::expected<protocols::fs::Error, size_t>>
@@ -368,7 +368,7 @@ async::result<std::expected<protocols::fs::ReadEntriesResult, managarm::fs::Erro
 
 async::result<protocols::fs::RecvResult>
 File::recvMsg(Process *, uint32_t, void *, size_t,
-		void *, size_t, size_t) {
+		void *, size_t, size_t, async::cancellation_token) {
 	std::cout << "posix \e[1;34m" << structName()
 			<< "\e[0m: Object does not implement recvMsg()" << std::endl;
 	co_return protocols::fs::Error::notSocket;
