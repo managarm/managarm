@@ -134,7 +134,7 @@ struct IcmpSocket {
 			helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t len,
 			void *addr_ptr, size_t addr_size,
-			std::vector<uint32_t> fds, struct ucred) {
+			std::vector<uint32_t> fds, struct ucred, async::cancellation_token) {
 		using arch::endian;
 		(void) creds;
 		(void) flags;

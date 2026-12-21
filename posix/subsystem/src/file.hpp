@@ -511,7 +511,8 @@ public:
 	ptSendMsg(void *object, helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t len,
 			void *addr, size_t addr_len,
-			std::vector<uint32_t> fds, struct ucred ucreds);
+			std::vector<uint32_t> fds, struct ucred ucreds,
+			async::cancellation_token cancellation);
 
 	static async::result<protocols::fs::Error>
 	ptListen(void *object);

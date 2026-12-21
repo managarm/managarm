@@ -1,8 +1,10 @@
 
 #include <atomic>
+#include <bragi/helpers-all.hpp>
 #include <bragi/helpers-std.hpp>
 #include <iostream>
 #include <optional>
+#include <vector>
 
 #include "fs.bragi.hpp"
 #include "protocols/fs/client.hpp"
@@ -406,20 +408,28 @@ File::sendto(const void *buf, size_t len, int flags, const struct sockaddr *addr
 	req.set_has_cmsg_creds(false);
 	req.set_has_cmsg_rights(false);
 
-	auto [offer, send_head, send_tail, send_data, imbue_creds, send_addr, recv_resp] =
+	auto [offer, send_head, send_tail, imbue_creds, send_data, send_addr, recv_resp] =
 	    co_await helix_ng::exchangeMsgs(
 	        _lane,
 	        helix_ng::offer(
 	            helix_ng::sendBragiHeadTail(req, frg::stl_allocator{}),
-	            helix_ng::sendBuffer(buf, len),
 	            helix_ng::imbueCredentials(),
+	            helix_ng::sendBuffer(buf, len),
 	            helix_ng::sendBuffer(addr_ptr, addr_length),
 	            helix_ng::recvInline()
 	        )
 	    );
 
-	if(auto e = checkServerIpc({offer.error(), send_head.error(), send_tail.error(),
-			send_data.error(), imbue_creds.error(), send_addr.error(), recv_resp.error()}); !e)
+	if (auto e = checkServerIpc(
+	        {offer.error(),
+	         send_head.error(),
+	         send_tail.error(),
+	         imbue_creds.error(),
+	         send_data.error(),
+	         send_addr.error(),
+	         recv_resp.error()}
+	    );
+	    !e)
 		co_return e.error() | toFsProtoError;
 
 	managarm::fs::SendMsgReply resp;

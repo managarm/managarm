@@ -40,7 +40,8 @@ public:
 
 	static async::result<frg::expected<protocols::fs::Error, size_t>> sendMsg(void *obj,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t len,
-			void *addr_ptr, size_t addr_size, std::vector<uint32_t> fds, struct ucred ucreds);
+			void *addr_ptr, size_t addr_size, std::vector<uint32_t> fds, struct ucred ucreds,
+			async::cancellation_token cancellation);
 
 
 	static async::result<protocols::fs::Error> bind(void *obj, helix_ng::CredentialsView creds,
