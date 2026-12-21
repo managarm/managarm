@@ -93,28 +93,35 @@ inline std::optional<uint64_t> deadlineAfter(std::optional<uint64_t> durationNs)
 	return deadline;
 }
 
-// Runs the sender that f(ct) returns and cancels ct at the deadline (a getClock() value), if any.
-// The sender reports the cancellation in its value (e.g., recurring_event::async_wait() yields false).
+// Runs the sender that f(ct) returns and cancels ct at the deadline (a getClock() value), if any,
+// or once cancellation is requested, whichever comes first.
+// The sender reports the cancellation in its value (e.g., recurring_event::async_wait() yields false);
+// callers tell a timeout and a cancellation apart by cancellation.is_cancellation_requested().
 template<typename F>
 requires std::invocable<F, async::cancellation_token>
 		&& async::Sender<std::invoke_result_t<F, async::cancellation_token>>
-auto withTimeout(F f, std::optional<uint64_t> deadline)
+auto withTimeout(F f, std::optional<uint64_t> deadline,
+		async::cancellation_token cancellation = {})
 		-> async::result<typename std::invoke_result_t<F, async::cancellation_token>::value_type> {
 	using T = typename std::invoke_result_t<F, async::cancellation_token>::value_type;
 
 	if(!deadline)
-		co_return co_await f(async::cancellation_token{});
+		co_return co_await f(cancellation);
 
 	// race_and_cancel() only takes senders without values.
 	auto timer = async::lambda([&](async::cancellation_token ct) -> async::result<void> {
 		co_await sleepUntil(*deadline, ct);
+	});
+	auto cancelled = async::lambda([&](async::cancellation_token ct) -> async::result<void> {
+		co_await async::suspend_indefinitely(ct, cancellation);
 	});
 	if constexpr (std::is_void_v<T>) {
 		co_await async::race_and_cancel(
 			async::lambda([&](async::cancellation_token ct) -> async::result<void> {
 				co_await f(ct);
 			}),
-			std::move(timer)
+			std::move(timer),
+			std::move(cancelled)
 		);
 	} else {
 		std::optional<T> value;
@@ -122,7 +129,8 @@ auto withTimeout(F f, std::optional<uint64_t> deadline)
 			async::lambda([&](async::cancellation_token ct) -> async::result<void> {
 				value.emplace(co_await f(ct));
 			}),
-			std::move(timer)
+			std::move(timer),
+			std::move(cancelled)
 		);
 		co_return std::move(*value);
 	}
