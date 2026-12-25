@@ -547,6 +547,15 @@ private:
 	frg::intrusive_shared_ptr<EvictionQueue, Allocator> evictionQueue_;
 };
 
+// Copies until the end of the range or until a page is missing.
+// Returns the number of bytes that were copied.
+std::expected<size_t, Error> doCopyTo(MemoryView *view, uintptr_t offset,
+		const void *pointer, size_t size, FetchFlags flags);
+
+// Like doCopyTo() but in the opposite direction.
+std::expected<size_t, Error> doCopyFrom(MemoryView *view, uintptr_t offset,
+		void *pointer, size_t size, FetchFlags flags);
+
 struct SliceRange {
 	MemoryView *view;
 	uintptr_t displacement;
@@ -1561,6 +1570,8 @@ struct CowPage {
 	ManagedSpace::ManagedPage *swapPage = nullptr;
 	CowState state = CowState::null;
 	unsigned int lockCount = 0;
+	// Number of in-flight accessRange() calls; these hold their own reference to the page.
+	unsigned int accessCount = 0;
 };
 
 struct CopyOnWriteMemory final : MemoryView /*, MemoryObserver */ {
@@ -1582,6 +1593,7 @@ public:
 	CopyOnWriteMemory &operator= (const CopyOnWriteMemory &) = delete;
 
 	size_t getLength() override;
+	coroutine<frg::expected<Error>> resize(size_t newSize) override;
 	coroutine<frg::expected<Error, smarter::shared_ptr<MemoryView>>> fork(
 		smarter::shared_ptr<Hierarchy> hierarchy
 	) override;
@@ -1593,6 +1605,10 @@ public:
 					async::cancellation_token ct) override;
 	std::expected<size_t, Error> accessRange(uintptr_t offset, size_t size,
 			FetchFlags flags, PageAccessFn fn) override;
+	// Drops the private copies such that the range reads as the underlying view again.
+	// Fails with Error::illegalState if it encounters a locked page.
+	coroutine<frg::expected<Error>> invalidateRange(uintptr_t offset, size_t size,
+			DiscardMode mode) override;
 	bool canBeIndirectionTarget() override;
 
 private:
@@ -1641,7 +1657,9 @@ private:
 	// Precondition: the caller has moved the page to CowState::inProgress.
 	// Postcondition: Moves the page into hasCopy state on success,
 	//                or moves it back into null state on failure.
-	coroutine<frg::expected<Error>> _materializePage(uintptr_t offset,
+	//                Returns false and leaves the page in null state
+	//                if invalidateRange() discarded it concurrently.
+	coroutine<frg::expected<Error, bool>> _materializePage(uintptr_t offset,
 			smarter::shared_ptr<CowPage> cowPage, smarter::shared_ptr<CowPage> sharedPage,
 			FetchFlags flags, async::cancellation_token ct);
 
@@ -1652,6 +1670,7 @@ private:
 	smarter::shared_ptr<MemoryView> _view;
 	// Constant after construction.
 	uintptr_t _viewOffset;
+	// Protected by _mutex.
 	size_t _length;
 	// Invariant: _chargedPages is equal to the number of pages in _ownedPages that have a page frame attached
 	//            plus the number of pages in _sharedPages.
