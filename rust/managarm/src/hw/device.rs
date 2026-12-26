@@ -218,6 +218,22 @@ impl Device {
         .await
     }
 
+    pub async fn get_acpi_resources(&self) -> Result<AcpiResources> {
+        let response: bindings::AcpiGetResourcesReply = self
+            .request_tailed(&bindings::AcpiGetResourcesRequest::new())
+            .await?;
+
+        if response.error() != bindings::Errors::Success {
+            return Err(Error::from(response.error()));
+        }
+
+        Ok(AcpiResources {
+            io_ports: response.io_ports().to_vec(),
+            fixed_io_ports: response.fixed_io_ports().to_vec(),
+            irqs: response.irqs().to_vec(),
+        })
+    }
+
     /// Returns the full path of a device tree node, e.g. `/soc/serial@9000000`.
     pub async fn get_dt_path(&self) -> Result<String> {
         let response: bindings::GetDtPathResponse = self
