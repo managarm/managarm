@@ -1213,6 +1213,16 @@ struct ThreadGroup : std::enable_shared_from_this<ThreadGroup> {
 		return {_euid, _egid};
 	}
 
+	struct CredentialIds {
+		uid_t ruid, euid, suid;
+		gid_t rgid, egid, sgid;
+	};
+
+	CredentialIds credentialIds() {
+		std::lock_guard lock{credentialsMutex_};
+		return {_uid, _euid, _suid, _gid, _egid, _sgid};
+	}
+
 	protocols::fs::CreationCredentials creationCredentials() {
 		std::lock_guard lock{credentialsMutex_};
 		return {_euid, _egid, supplementaryGids_};
