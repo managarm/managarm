@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <netinet/in.h>
@@ -77,13 +78,13 @@ DEFINE_TEST(socket_peercred, ([] {
 	if(!child) {
 		// The test suite normally runs as root. Drop privileges in the child so
 		// that an implementation which hard-codes root credentials cannot pass.
-		if(!getuid()) {
+		if(!geteuid()) {
 			int ret = setgid(2000);
 			assert(!ret);
 			ret = setuid(1000);
 			assert(!ret);
 		}
-		assert(getuid() || getgid());
+		assert(geteuid() || getegid());
 
 		int fds[2];
 		int ret = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
@@ -95,8 +96,8 @@ DEFINE_TEST(socket_peercred, ([] {
 		assert(!ret);
 		assert(creds_size == sizeof(creds));
 		assert(creds.pid == getpid());
-		assert(creds.uid == getuid());
-		assert(creds.gid == getgid());
+		assert(creds.uid == geteuid());
+		assert(creds.gid == getegid());
 
 		close(fds[0]);
 		close(fds[1]);
@@ -108,6 +109,86 @@ DEFINE_TEST(socket_peercred, ([] {
 	assert(ret == child);
 	assert(WIFEXITED(status));
 	assert(WEXITSTATUS(status) == 0);
+}));
+
+DEFINE_TEST(socket_peercred_effective_ids, ([] {
+	if(geteuid() != 0)
+		skip_test("requires permission to set distinct real and effective IDs");
+
+	constexpr uid_t realUid = 1000;
+	constexpr uid_t effectiveUid = 1001;
+	constexpr gid_t realGid = 2000;
+	constexpr gid_t effectiveGid = 2001;
+
+	auto checkPeer = [](int fd, pid_t pid) {
+		struct ucred creds;
+		socklen_t size = sizeof(creds);
+		assert_errno("getsockopt", getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &creds, &size) == 0);
+		assert(size == sizeof(creds));
+		assert(creds.pid == pid);
+		assert(creds.uid == effectiveUid);
+		assert(creds.gid == effectiveGid);
+	};
+
+	int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert_errno("socket", listener >= 0);
+	struct sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+	int nameLen = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+			"posix-tests-peercred-%ld", static_cast<long>(getpid()));
+	assert(nameLen > 0 && static_cast<size_t>(nameLen) < sizeof(addr.sun_path) - 1);
+	socklen_t addrLen = offsetof(struct sockaddr_un, sun_path) + 1 + nameLen;
+	assert_errno("bind", bind(listener, reinterpret_cast<struct sockaddr *>(&addr), addrLen) == 0);
+	assert_errno("listen", listen(listener, 1) == 0);
+	struct timeval timeout{5, 0};
+	assert_errno("setsockopt",
+			setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+
+	pid_t child = fork();
+	assert_errno("fork", child >= 0);
+	if(!child) {
+		close(listener);
+		assert_errno("setresgid", setresgid(realGid, effectiveGid, effectiveGid) == 0);
+		assert_errno("setresuid", setresuid(realUid, effectiveUid, effectiveUid) == 0);
+
+		int pair[2];
+		assert_errno("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+		assert_errno("socket", client >= 0);
+		assert_errno("setsockopt",
+				setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+		assert_errno("setsockopt",
+				setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+		assert_errno("connect", connect(client, reinterpret_cast<struct sockaddr *>(&addr), addrLen) == 0);
+
+		assert_errno("setegid", setegid(realGid) == 0);
+		assert_errno("seteuid", seteuid(realUid) == 0);
+		checkPeer(pair[0], getpid());
+		close(pair[0]);
+		close(pair[1]);
+
+		// Tell the parent to query the snapshot and keep the peer open until it does.
+		assert_errno("write", write(client, "x", 1) == 1);
+		char byte;
+		assert_errno("read acknowledgment", read(client, &byte, 1) == 1);
+		close(client);
+		_exit(0);
+	}
+
+	int accepted = accept(listener, nullptr, nullptr);
+	assert_errno("accept", accepted >= 0);
+	assert_errno("setsockopt",
+			setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+	char byte;
+	assert_errno("read readiness byte", read(accepted, &byte, 1) == 1);
+	checkPeer(accepted, child);
+	assert_errno("write acknowledgment", write(accepted, "x", 1) == 1);
+	close(accepted);
+	close(listener);
+
+	int status;
+	assert_errno("waitpid", waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }));
 
 DEFINE_TEST(socket_shutdown_wr, ([] {

@@ -133,8 +133,7 @@ public:
 			_sockpath{}, _nameType{NameType::unnamed}, _isInherited{false}, socktype_{socktype}, socketpair_{socketpair}, listen_{false} {
 		if(credentialProcess) {
 			_ownerPid = credentialProcess->pid();
-			_ownerUid = credentialProcess->threadGroup()->uid();
-			_ownerGid = credentialProcess->threadGroup()->gid();
+			std::tie(_ownerUid, _ownerGid) = credentialProcess->threadGroup()->effectiveIds();
 		}
 	}
 
@@ -939,8 +938,7 @@ public:
 		}
 
 		auto ownerPid = process->pid();
-		auto ownerUid = process->threadGroup()->uid();
-		auto ownerGid = process->threadGroup()->gid();
+		auto [ownerUid, ownerGid] = process->threadGroup()->effectiveIds();
 
 		smarter::shared_ptr<OpenFile> server;
 		{
@@ -1340,11 +1338,11 @@ private:
 	std::deque<Packet> _recvQueue;
 
 	// Protected by unSocketMutex.
-	int _ownerPid;
+	pid_t _ownerPid;
 	// Protected by unSocketMutex.
-	int _ownerUid;
+	uid_t _ownerUid;
 	// Protected by unSocketMutex.
-	int _ownerGid;
+	gid_t _ownerGid;
 
 	// For connected sockets, this is the socket we are connected to.
 	// Protected by unSocketMutex.
