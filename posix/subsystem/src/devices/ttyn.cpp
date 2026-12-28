@@ -1,6 +1,7 @@
 #include <asm/ioctls.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <async/recurring-event.hpp>
 #include <helix/dispatcher-pool.hpp>
 
 #include "../common.hpp"
@@ -14,20 +15,119 @@
 
 #include <termios.h>
 
+#include <algorithm>
 #include <bitset>
 #include <mutex>
 
+namespace {
+
 std::mutex vtMutex;
-// Protected by vtMutex.
+// VT state and its generation are protected by vtMutex.
 int activeVt = 1;
+uint64_t activeVtSeq = 1;
+async::recurring_event activeVtChanged;
 // Protected by vtMutex.
 int nextVt = 2;
 
-namespace {
-	constexpr bool logVTRequests = false;
-}
+constexpr bool logVTRequests = false;
 
-namespace {
+struct ActiveVtFile {
+	static constexpr int64_t attributeSize = 4096;
+	static constexpr int regularEvents = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+	// Logind relies on EPOLLERR, which epoll reports even if the interest mask is zero.
+	static constexpr int changeEvents = EPOLLPRI | EPOLLERR;
+
+	// Protected by vtMutex, so a read acknowledges exactly the version it returns.
+	uint64_t seenSeq = 0;
+	bool closed = false;
+	int64_t offset = 0;
+	std::string contents;
+
+	template<VfsSeek whence>
+	static async::result<protocols::fs::SeekResult> seek(void *object, int64_t delta) {
+		auto &self = *static_cast<ActiveVtFile *>(object);
+		std::lock_guard lock{vtMutex};
+		int64_t base = whence == VfsSeek::relative ? self.offset
+				: whence == VfsSeek::eof ? attributeSize : 0;
+		int64_t target;
+		if(__builtin_add_overflow(base, delta, &target) || target < 0)
+			co_return protocols::fs::Error::illegalArguments;
+		self.offset = target;
+		co_return target;
+	}
+
+	size_t readAt(int64_t position, void *buffer, size_t length) {
+		if(!length)
+			return 0;
+		if(!position || contents.empty()) {
+			contents = "tty" + std::to_string(activeVt) + "\n";
+			seenSeq = activeVtSeq;
+		}
+		if(static_cast<uint64_t>(position) >= contents.size())
+			return 0;
+		auto chunk = std::min(length, contents.size() - static_cast<size_t>(position));
+		memcpy(buffer, contents.data() + position, chunk);
+		return chunk;
+	}
+
+	static const protocols::fs::FileOperations operations;
+};
+
+const protocols::fs::FileOperations ActiveVtFile::operations{
+	.seekAbs = &seek<VfsSeek::absolute>,
+	.seekRel = &seek<VfsSeek::relative>,
+	.seekEof = &seek<VfsSeek::eof>,
+	.read = +[](void *object, helix_ng::CredentialsView, void *buffer, size_t length,
+			async::cancellation_token) -> async::result<protocols::fs::ReadResult> {
+		auto &self = *static_cast<ActiveVtFile *>(object);
+		std::lock_guard lock{vtMutex};
+		auto chunk = self.readAt(self.offset, buffer, length);
+		self.offset += chunk;
+		co_return chunk;
+	},
+	.pread = +[](void *object, int64_t position, helix_ng::CredentialsView,
+			void *buffer, size_t length) -> async::result<protocols::fs::ReadResult> {
+		if(position < 0)
+			co_return std::unexpected{protocols::fs::Error::illegalArguments};
+		auto &self = *static_cast<ActiveVtFile *>(object);
+		std::lock_guard lock{vtMutex};
+		co_return self.readAt(position, buffer, length);
+	},
+	.pollWait = +[](void *object, uint64_t sequence, int mask,
+			async::cancellation_token cancellation)
+			-> async::result<frg::expected<protocols::fs::Error, PollWaitResult>> {
+		auto &self = *static_cast<ActiveVtFile *>(object);
+		std::unique_lock lock{vtMutex};
+		if(sequence > activeVtSeq)
+			co_return protocols::fs::Error::illegalArguments;
+		while(sequence == activeVtSeq && !self.closed
+				&& !cancellation.is_cancellation_requested()) {
+			lock.unlock();
+			auto result = co_await activeVtChanged.async_wait_if([&] {
+				std::lock_guard lock{vtMutex};
+				return sequence == activeVtSeq && !self.closed;
+			}, cancellation);
+			lock.lock();
+			if(!result)
+				break;
+		}
+		if(self.closed)
+			co_return PollWaitResult{activeVtSeq, 0};
+		int edges = sequence == 0 ? regularEvents : 0;
+		if(sequence < activeVtSeq && self.seenSeq < activeVtSeq)
+			edges |= changeEvents;
+		co_return PollWaitResult{activeVtSeq, edges & mask};
+	},
+	.pollStatus = +[](void *object)
+			-> async::result<frg::expected<protocols::fs::Error, PollStatusResult>> {
+		auto &self = *static_cast<ActiveVtFile *>(object);
+		std::lock_guard lock{vtMutex};
+		int status = regularEvents;
+		if(self.seenSeq < activeVtSeq)
+			status |= changeEvents;
+		co_return PollStatusResult{activeVtSeq, status};
+	}
+};
 
 struct TTYNFile final : FileWithDefaults {
 private:
@@ -246,11 +346,18 @@ private:
 			);
 			FRG_CO_TRY(checkClientIpc(extractCreds.error()));
 			bool opened;
+			bool changed;
 			{
 				std::lock_guard lock{vtMutex};
 				opened = req.vt_mode() < nextVt;
-				activeVt = req.vt_mode();
+				changed = activeVt != req.vt_mode();
+				if(changed) {
+					activeVt = req.vt_mode();
+					++activeVtSeq;
+				}
 			}
+			if(changed)
+				activeVtChanged.raise();
 			if(!opened)
 				std::println("\e[35mposix: Warning: Activating VT {} which has not been opened yet\e[39m", req.vt_mode());
 			if(logVTRequests) {
@@ -374,4 +481,29 @@ private:
 
 std::shared_ptr<UnixDevice> createTTYNDevice(int n) {
 	return std::make_shared<TTYNDevice>(n);
+}
+
+protocols::fs::OpenResult openActiveVt() {
+	auto [localControl, remoteControl] = helix::createStream();
+	auto [localPassthrough, remotePassthrough] = helix::createStream();
+	auto file = smarter::make_shared<ActiveVtFile>();
+	{
+		std::lock_guard lock{vtMutex};
+		file->seenSeq = activeVtSeq;
+	}
+
+	auto &pool = helix::DispatcherPool::global();
+	pool.detach(protocols::fs::servePassthrough(
+			std::move(localPassthrough), file, &ActiveVtFile::operations, {}));
+	pool.detach([](helix::UniqueLane control, smarter::shared_ptr<ActiveVtFile> file)
+			-> async::result<void> {
+		co_await protocols::fs::serveFile(std::move(control), file.get(), &ActiveVtFile::operations);
+		{
+			std::lock_guard lock{vtMutex};
+			file->closed = true;
+		}
+		activeVtChanged.raise();
+	}(std::move(localControl), std::move(file)));
+
+	return {std::move(remoteControl), std::move(remotePassthrough)};
 }

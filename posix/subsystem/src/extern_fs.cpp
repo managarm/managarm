@@ -495,6 +495,17 @@ private:
 	async::result<frg::expected<Error, PollWaitResult>>
 	pollWait(Process *, uint64_t sequence, int mask,
 			async::cancellation_token cancellation) override {
+		if(_pollable) {
+			if(!isOpen())
+				co_return Error::fileClosed;
+			auto result = co_await _file.pollWait(sequence, mask, cancellation);
+			if(!isOpen())
+				co_return Error::fileClosed;
+			if(!result)
+				co_return result.error() | toPosixError;
+			co_return result.value();
+		}
+
 		(void)mask;
 
 		if(sequence > 1)
@@ -507,6 +518,17 @@ private:
 
 	async::result<frg::expected<Error, PollStatusResult>>
 	pollStatus(Process *) override {
+		if(_pollable) {
+			if(!isOpen())
+				co_return Error::fileClosed;
+			auto result = co_await _file.pollStatus();
+			if(!isOpen())
+				co_return Error::fileClosed;
+			if(!result)
+				co_return result.error() | toPosixError;
+			co_return result.value();
+		}
+
 		co_return PollStatusResult{1, EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM};
 	}
 
@@ -525,9 +547,10 @@ private:
 
 public:
 	OpenFile(helix::UniqueLane control, helix::UniqueLane lane,
-			std::shared_ptr<MountView> mount, smarter::shared_ptr<FsLink, LinkRc> link)
+			std::shared_ptr<MountView> mount, smarter::shared_ptr<FsLink, LinkRc> link,
+			bool pollable)
 	: File{FileKind::unknown, StructName::get("externfs.file"), std::move(mount), std::move(link)},
-			_control{std::move(control)}, _file{std::move(lane)} { }
+			_control{std::move(control)}, _file{std::move(lane)}, _pollable{pollable} { }
 
 	~OpenFile() override {
 		// It's not necessary to do any cleanup here.
@@ -564,6 +587,7 @@ public:
 private:
 	helix::UniqueLane _control;
 	protocols::fs::File _file;
+	bool _pollable;
 };
 
 struct RegularNode final : Node {
@@ -616,7 +640,7 @@ private:
 		HEL_CHECK(pull_passthrough.error());
 
 		auto file = smarter::make_shared<OpenFile>(pull_ctrl.descriptor(),
-				pull_passthrough.descriptor(), std::move(mount), std::move(link));
+			pull_passthrough.descriptor(), std::move(mount), std::move(link), resp->pollable() != 0);
 		file->setupWeakFile(file);
 		co_return File::constructHandle(std::move(file));
 	}
@@ -1293,7 +1317,7 @@ private:
 		HEL_CHECK(pull_passthrough.error());
 
 		auto file = smarter::make_shared<OpenFile>(pull_ctrl.descriptor(),
-				pull_passthrough.descriptor(), std::move(mount), std::move(link));
+			pull_passthrough.descriptor(), std::move(mount), std::move(link), resp->pollable() != 0);
 		file->setupWeakFile(file);
 		co_return File::constructHandle(std::move(file));
 	}
@@ -1884,7 +1908,7 @@ smarter::shared_ptr<FsLink, LinkRc> createRoot(helix::UniqueLane sb_lane, helix:
 smarter::shared_ptr<File, FileHandle>
 createFile(helix::UniqueLane lane, std::shared_ptr<MountView> mount, smarter::shared_ptr<FsLink, LinkRc> link) {
 	auto file = smarter::make_shared<OpenFile>(helix::UniqueLane{},
-			std::move(lane), std::move(mount), std::move(link));
+			std::move(lane), std::move(mount), std::move(link), false);
 	file->setupWeakFile(file);
 	return File::constructHandle(std::move(file));
 }

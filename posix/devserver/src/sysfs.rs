@@ -26,7 +26,14 @@ pub trait Attribute: Send + Sync {
         4096
     }
 
-    async fn show(&self) -> Result<Vec<u8>, fs::server::Error>;
+    /// Returns a custom file, or uses the standard show/store path with `None`.
+    async fn open(&self) -> Result<Option<fs::server::OpenedFile>, fs::server::Error> {
+        Ok(None)
+    }
+
+    async fn show(&self) -> Result<Vec<u8>, fs::server::Error> {
+        Err(fs::server::Error::IllegalOperationTarget)
+    }
 
     async fn store(&self, _data: &[u8]) -> Result<(), fs::server::Error> {
         Err(fs::server::Error::IllegalOperationTarget)
@@ -359,7 +366,7 @@ impl fs::server::Node for SysfsNode {
         _read: bool,
         write: bool,
         _append: bool,
-    ) -> Result<Arc<dyn fs::server::File>, fs::server::Error> {
+    ) -> Result<fs::server::OpenedFile, fs::server::Error> {
         match &self.kind {
             NodeKind::Directory { entries, .. } => {
                 // '.' and '..' are not stored in the tree; synthesize them in front of the entries.
@@ -377,22 +384,25 @@ impl fs::server::Node for SysfsNode {
                         .iter()
                         .map(|(name, child)| (name.clone(), child.ino as u64, child.file_type())),
                 );
-                Ok(Arc::new(DirectoryFile {
+                Ok(fs::server::OpenedFile::Local(Arc::new(DirectoryFile {
                     entries: listing,
                     cursor: Mutex::new(0),
-                }))
+                })))
             }
             NodeKind::Attribute { attr } => {
                 if write && !attr.writable() {
                     return Err(fs::server::Error::AccessDenied);
                 }
-                Ok(Arc::new(AttributeFile {
+                if let Some(file) = attr.open().await? {
+                    return Ok(file);
+                }
+                Ok(fs::server::OpenedFile::Local(Arc::new(AttributeFile {
                     attr: attr.clone(),
                     state: async_lock::Mutex::new(AttributeState {
                         data: None,
                         offset: 0,
                     }),
-                }))
+                })))
             }
             // Same as posix-subsystem: do not allow symlinks to be opened.
             NodeKind::Symlink { .. } => Err(fs::server::Error::IllegalOperationTarget),

@@ -687,6 +687,11 @@ head(128):
 message NodeOpenResponse 48 {
 head(128):
 	Errors error;
+
+	tags {
+		// The passthrough lane implements the file poll operations.
+		tag(1) uint8 pollable;
+	}
 }
 
 message ChownRequest 49 {

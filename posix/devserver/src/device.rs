@@ -545,7 +545,7 @@ impl Attribute for UeventAttribute {
 // Root struct of the device model.
 // Owns the device registry and the sysfs tree.
 pub struct Model {
-    events_lane: Handle,
+    events_lane: Arc<Handle>,
     pub root: Arc<SysfsNode>,
     pub devices_dir: Arc<SysfsNode>,
     pub virtual_dir: Arc<SysfsNode>,
@@ -584,7 +584,7 @@ impl Model {
         root.dir("fs").unwrap().dir("cgroup").unwrap();
 
         Arc::new_cyclic(|self_ref| Self {
-            events_lane,
+            events_lane: Arc::new(events_lane),
             root,
             devices_dir,
             virtual_dir,
@@ -926,6 +926,10 @@ impl Model {
 
         let req = proto::EmitUeventRequest::new(buffer);
         self.events_request(&req).await
+    }
+
+    pub fn events_lane(&self) -> Arc<Handle> {
+        self.events_lane.clone()
     }
 
     async fn events_request<M: Message>(&self, req: &M) -> Result<()> {

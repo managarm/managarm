@@ -157,6 +157,16 @@ pub trait File {
     }
 }
 
+/// A file served locally or by a server that provides its own fs protocol lanes.
+pub enum OpenedFile {
+    Local(Arc<dyn File>),
+    Passthrough {
+        control: hel::Handle,
+        passthrough: hel::Handle,
+        pollable: bool,
+    },
+}
+
 /// Operations that a filesystem node served via [`serve_node`] can implement.
 /// Unimplemented operations fail with [`Error::IllegalOperationTarget`].
 #[allow(unused_variables)]
@@ -191,7 +201,7 @@ pub trait Node {
         Err(Error::IllegalOperationTarget)
     }
 
-    async fn open(&self, read: bool, write: bool, append: bool) -> Result<Arc<dyn File>, Error> {
+    async fn open(&self, read: bool, write: bool, append: bool) -> Result<OpenedFile, Error> {
         Err(Error::IllegalOperationTarget)
     }
 
@@ -907,23 +917,36 @@ async fn handle_node_open(
         .await
     {
         Ok(file) => {
-            let (control_local, control_remote) = hel::create_stream()?;
-            let (pt_local, pt_remote) = hel::create_stream()?;
-            hel::spawn(serve_control(control_local));
-            hel::spawn(serve_passthrough(pt_local, file));
+            let (control, passthrough, pollable) = match file {
+                OpenedFile::Local(file) => {
+                    let (control_local, control_remote) = hel::create_stream()?;
+                    let (pt_local, pt_remote) = hel::create_stream()?;
+                    hel::spawn(serve_control(control_local));
+                    hel::spawn(serve_passthrough(pt_local, file));
+                    (control_remote, pt_remote, false)
+                }
+                OpenedFile::Passthrough {
+                    control,
+                    passthrough,
+                    pollable,
+                } => (control, passthrough, pollable),
+            };
 
-            let resp = bindings::NodeOpenResponse::new(Error::Success);
+            let mut resp = bindings::NodeOpenResponse::new(Error::Success);
+            if pollable {
+                resp.set_pollable(1);
+            }
             let head = bragi::head_to_bytes(&resp)?;
             let (send_resp, push_control, push_pt) = hel::submit_async(
                 &conversation,
                 (
                     hel::SendBuffer::new(&head),
                     hel::PushDescriptor::new(
-                        &control_remote,
+                        &control,
                         hel_sys::kHelRightInvoke | hel_sys::kHelRightManage,
                     ),
                     hel::PushDescriptor::new(
-                        &pt_remote,
+                        &passthrough,
                         hel_sys::kHelRightInvoke | hel_sys::kHelRightManage,
                     ),
                 ),

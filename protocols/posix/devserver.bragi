@@ -42,4 +42,10 @@ group {
 	tail:
 		string path;
 	}
+
+	// Opens the tty0 active attribute. The response pushes the control
+	// and passthrough lanes of a new open file.
+	message OpenActiveVtRequest 4 {
+	head(128):
+	}
 }
