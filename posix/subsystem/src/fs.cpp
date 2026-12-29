@@ -9,6 +9,16 @@
 
 #include "fs.hpp"
 #include "process.hpp"
+#include "vfs.hpp"
+
+namespace {
+
+bool belongsToGroup(const FileAccessCredentials &credentials, gid_t gid) {
+	return credentials.gid == gid
+			|| std::ranges::find(credentials.supplementaryGroups, gid) != credentials.supplementaryGroups.end();
+}
+
+} // namespace
 
 Error checkAccess(const FileAccessCredentials &credentials, const InodePermissions &stats,
 		VfsType type, int requested) {
@@ -27,9 +37,7 @@ Error checkAccess(const FileAccessCredentials &credentials, const InodePermissio
 	auto permissions = stats.mode;
 	if(credentials.uid == static_cast<uid_t>(stats.uid)) {
 		permissions >>= 6;
-	} else if(auto gid = static_cast<gid_t>(stats.gid); credentials.gid == gid
-			|| std::ranges::find(credentials.supplementaryGroups, gid)
-					!= credentials.supplementaryGroups.end()) {
+	} else if(belongsToGroup(credentials, static_cast<gid_t>(stats.gid))) {
 		permissions >>= 3;
 	}
 
@@ -263,9 +271,21 @@ async::result<Error> FsNode::chmod(int mode) {
 	co_return Error::accessDenied;
 }
 
-async::result<Error> FsNode::chmodForCaller(Process &, int mode) {
+async::result<Error> FsNode::chmodForCaller(Process &process, int mode) {
+	auto credentials = process.threadGroup()->effectiveFileCredentials();
 	co_await inodeMutex.async_lock();
 	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
+
+	mode &= 07777;
+	if(credentials.uid != 0) {
+		auto stats = co_await getPermissions();
+		if(!stats)
+			co_return stats.error();
+		if(credentials.uid != static_cast<uid_t>(stats.value().uid))
+			co_return Error::insufficientPermissions;
+		if((mode & S_ISGID) && !belongsToGroup(credentials, static_cast<gid_t>(stats.value().gid)))
+			mode &= ~S_ISGID;
+	}
 	co_return co_await chmod(mode);
 }
 
@@ -277,9 +297,24 @@ async::result<std::expected<void, Error>> FsNode::chown(std::optional<uid_t> uid
 }
 
 async::result<std::expected<void, Error>>
-FsNode::chownForCaller(Process &, std::optional<uid_t> uid, std::optional<gid_t> gid) {
+FsNode::chownForCaller(Process &process, std::optional<uid_t> uid, std::optional<gid_t> gid) {
+	if(!uid && !gid)
+		co_return {};
+
+	auto credentials = process.threadGroup()->effectiveFileCredentials();
 	co_await inodeMutex.async_lock();
 	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
+
+	if(credentials.uid != 0) {
+		auto stats = co_await getPermissions();
+		if(!stats)
+			co_return std::unexpected{stats.error()};
+		auto owner = static_cast<uid_t>(stats.value().uid);
+		auto group = static_cast<gid_t>(stats.value().gid);
+		if(credentials.uid != owner || (uid && *uid != owner)
+				|| (gid && *gid != group && !belongsToGroup(credentials, *gid)))
+			co_return std::unexpected{Error::insufficientPermissions};
+	}
 	co_return co_await chown(uid, gid);
 }
 
@@ -290,6 +325,27 @@ async::result<Error> FsNode::utimensat(std::optional<timespec> atime, std::optio
 
 	std::cout << "\e[31m" "posix: utimensat() is not implemented for this FsNode" "\e[39m" << std::endl;
 	co_return Error::accessDenied;
+}
+
+async::result<Error> FsNode::utimensatForCaller(Process &process, std::optional<timespec> atime,
+		std::optional<timespec> mtime, timespec ctime, bool setBothToNow) {
+	auto credentials = process.threadGroup()->effectiveFileCredentials();
+	co_await inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, inodeMutex};
+
+	if(credentials.uid != 0) {
+		auto stats = co_await getPermissions();
+		if(!stats)
+			co_return stats.error();
+		if(credentials.uid != static_cast<uid_t>(stats.value().uid)) {
+			if(!setBothToNow)
+				co_return Error::insufficientPermissions;
+			auto access = checkAccess(credentials, stats.value(), getType(), W_OK);
+			if(access != Error::success)
+				co_return access;
+		}
+	}
+	co_return co_await utimensat(atime, mtime, ctime);
 }
 
 async::result<std::expected<void, Error>> FsNode::swapon() {

@@ -298,6 +298,8 @@ public:
 
 	// Changes timestamps on a node
 	virtual async::result<Error> utimensat(std::optional<timespec> atime, std::optional<timespec> mtime, timespec ctime);
+	async::result<Error> utimensatForCaller(Process &process, std::optional<timespec> atime,
+			std::optional<timespec> mtime, timespec ctime, bool setBothToNow);
 
 	// Starts swapping to a regular file
 	virtual async::result<std::expected<void, Error>> swapon();

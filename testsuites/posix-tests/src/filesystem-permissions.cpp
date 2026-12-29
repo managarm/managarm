@@ -236,6 +236,19 @@ void test_permissions(bool useTmpfs) {
 	create_file(victim, 0644);
 	expect_success(symlink("loop", loop.c_str()));
 
+	struct stat owner{};
+	expect_success(stat(groupFile.c_str(), &owner));
+	struct stat updated{};
+	expect_success(chmod(groupFile.c_str(), 06755));
+	expect_success(chown(groupFile.c_str(), owner.st_uid, -1));
+	expect_success(stat(groupFile.c_str(), &updated));
+	assert((updated.st_mode & 07777) == 0755);
+
+	expect_success(chmod(groupFile.c_str(), 06755));
+	expect_success(chown(groupFile.c_str(), -1, owner.st_gid));
+	expect_success(stat(groupFile.c_str(), &updated));
+	assert((updated.st_mode & 07777) == 0755);
+
 	constexpr uid_t otherUid = 65534;
 	constexpr gid_t otherGid = 65534;
 	constexpr gid_t supplementaryGid = 65533;

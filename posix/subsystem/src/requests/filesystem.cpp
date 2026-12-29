@@ -1590,6 +1590,12 @@ HandleRequest::operator()(managarm::posix::UtimensAtRequest &&req,
 
 	logRequest(logRequests || logPaths, self, "UTIMENSAT");
 
+	if(req.atimeNsec() == UTIME_OMIT && req.mtimeNsec() == UTIME_OMIT) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UtimensAtResponse>(
+				conversation, managarm::posix::Errors::SUCCESS));
+		co_return {};
+	}
+
 	ViewPath relativeTo;
 	smarter::shared_ptr<File, FileHandle> file;
 	smarter::shared_ptr<FsNode> target = nullptr;
@@ -1664,7 +1670,8 @@ HandleRequest::operator()(managarm::posix::UtimensAtRequest &&req,
 		mtime = {static_cast<time_t>(req.mtimeSec()), static_cast<long>(req.mtimeNsec())};
 	}
 
-	auto error = co_await target->utimensat(atime, mtime, time);
+	auto setBothToNow = req.atimeNsec() == UTIME_NOW && req.mtimeNsec() == UTIME_NOW;
+	auto error = co_await target->utimensatForCaller(*self, atime, mtime, time, setBothToNow);
 
 	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UtimensAtResponse>(conversation, error | toPosixProtoError));
 	co_return {};

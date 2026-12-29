@@ -128,6 +128,11 @@ public:
 
 	async::result<std::expected<void, Error>> chown(std::optional<uid_t> uid, std::optional<gid_t> gid) override {
 		std::lock_guard lock{_metaMutex};
+		if(getType() == VfsType::regular && (uid || gid)) {
+			_mode &= ~S_ISUID;
+			if(_mode & S_IXGRP)
+				_mode &= ~S_ISGID;
+		}
 		if(uid)
 			_uid = *uid;
 		if(gid)

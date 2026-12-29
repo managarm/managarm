@@ -934,12 +934,19 @@ async::result<protocols::fs::Error> Inode::chmod(int mode) {
 async::result<protocols::fs::Error> Inode::chown(std::optional<uid_t> uid, std::optional<gid_t> gid) {
 	co_await readyEvent.wait();
 
-	if (uid)
-		diskInode()->setOwnerUid(*uid);
-	if (gid)
-		diskInode()->setOwnerGid(*gid);
+	auto inode = diskInode();
+	if ((inode->mode & EXT2_S_IFMT) == EXT2_S_IFREG && (uid || gid)) {
+		inode->mode &= ~S_ISUID;
+		if (inode->mode & S_IXGRP)
+			inode->mode &= ~S_ISGID;
+	}
 
-	updateInodeChecksum(fs, diskInode(), number);
+	if (uid)
+		inode->setOwnerUid(*uid);
+	if (gid)
+		inode->setOwnerGid(*gid);
+
+	updateInodeChecksum(fs, inode, number);
 
 	diskInodeWindow.markDirty();
 
