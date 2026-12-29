@@ -8,6 +8,7 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/statfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -21,23 +22,23 @@
 
 namespace {
 
-// Runs the test on a file in the root file system (served by libblockfs on Managarm)
-// and on a file in /tmp (served by posix).
+// Exercise file-backed and tmpfs files when both filesystem types are available.
 template<typename F>
 void with_files(F f) {
-#if defined(__managarm__)
-	const char *parents[] = {"/", "/tmp/"};
-#else
-	const char *parents[] = {"/tmp/"};
-#endif
-	for(auto parent : parents) {
+	auto with_file = [&](const char *parent) {
 		auto path = std::string{parent} + "posix-tests-record-locks-XXXXXX";
 		int fd = mkstemp(path.data());
 		assert_errno("mkstemp", fd >= 0);
 		close(fd);
 		frg::scope_exit cleanup{[&] { unlink(path.c_str()); }};
 		f(path.c_str());
-	}
+	};
+	struct statfs varTmp{}, devShm{};
+	assert_errno("statfs", statfs("/var/tmp", &varTmp) == 0);
+	assert_errno("statfs", statfs("/dev/shm", &devShm) == 0);
+	if(varTmp.f_type != devShm.f_type)
+		with_file("/var/tmp/");
+	with_file("/dev/shm/");
 }
 
 int open_file(const char *path, int flags = O_RDWR) {
