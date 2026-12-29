@@ -12,6 +12,11 @@
 
 #include <frg/scope_exit.hpp>
 
+#if defined(__managarm__)
+#include <linux/magic.h>
+#include <sys/statfs.h>
+#endif
+
 #include "testsuite.hpp"
 
 namespace {
@@ -754,9 +759,10 @@ DEFINE_TEST(rename_exchange_noreplace, ([] {
 }))
 
 #if defined(__managarm__)
-// The scratch directory is on ext2, which does not support exchanging files.
+// The Managarm ext2 backend does not support exchanging files.
 DEFINE_TEST(rename_exchange_unsupported_fs, ([] {
-	auto dir = make_scratch();
+	std::string dir = "/var/tmp/posix-tests-rename-XXXXXX";
+	assert_errno("mkdtemp", mkdtemp(dir.data()));
 	auto a = dir + "/a";
 	auto b = dir + "/b";
 	frg::scope_exit cleanup{[&] {
@@ -764,6 +770,7 @@ DEFINE_TEST(rename_exchange_unsupported_fs, ([] {
 		unlink(b.c_str());
 		rmdir(dir.c_str());
 	}};
+
 	create_file(a);
 	create_file(b);
 	auto inode_a = inode_of(a);
