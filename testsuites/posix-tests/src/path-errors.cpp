@@ -42,6 +42,35 @@ void create_file(const std::string &path) {
 
 // The expected errnos match Linux.
 
+DEFINE_TEST(execve_path_permissions, ([] {
+	auto dir = make_scratch();
+	auto file = dir + "/file";
+	auto script = dir + "/script";
+	auto loop = dir + "/loop";
+	frg::scope_exit cleanup{[&] {
+		unlink(loop.c_str());
+		unlink(script.c_str());
+		unlink(file.c_str());
+		rmdir(dir.c_str());
+	}};
+
+	create_file(file);
+	assert(chmod(file.c_str(), 0644) == 0);
+	int fd = open(script.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0700);
+	assert(fd >= 0);
+	auto shebang = "#!" + file + "\n";
+	assert(write(fd, shebang.data(), shebang.size()) == static_cast<ssize_t>(shebang.size()));
+	assert(close(fd) == 0);
+	assert(chmod(script.c_str(), 0700) == 0);
+	assert(symlink("loop", loop.c_str()) == 0);
+
+	char *const argv[] = {file.data(), nullptr};
+	char *const envp[] = {nullptr};
+	assert(execve(file.c_str(), argv, envp) == -1 && errno == EACCES);
+	assert(execve(script.c_str(), argv, envp) == -1 && errno == EACCES);
+	assert(execve(loop.c_str(), argv, envp) == -1 && errno == ELOOP);
+}))
+
 DEFINE_TEST(rmdir_rename_mount_point, ([] {
 	errno = 0;
 	assert(rmdir("/") == -1);

@@ -328,25 +328,21 @@ async::result<void> observeThread(std::shared_ptr<Process> self,
 
 			auto error = co_await Process::exec(self,
 					path, std::move(args), std::move(env));
-			if(error == Error::success) {
-				// Continue
-			}else if(error == Error::noSuchFile) {
+			if(error != Error::success) {
+				int execErrno;
+				switch(error) {
+					case Error::noSuchFile: execErrno = ENOENT; break;
+					case Error::badExecutable:
+					case Error::eof: execErrno = ENOEXEC; break;
+					case Error::accessDenied: execErrno = EACCES; break;
+					case Error::symlinkLoop: execErrno = ELOOP; break;
+					default:
+						std::cout << "posix: exec: unhandled error from Process::exec, we got: " << (int)error << std::endl;
+						execErrno = EIO;
+						break;
+				}
 				gprs[kHelRegError] = kHelErrNone;
-				gprs[kHelRegOut0] = ENOENT;
-				HEL_CHECK(helStoreRegisters(thread.getHandle(), kHelRegsGeneral, &gprs));
-
-				HEL_CHECK(helResume(thread.getHandle()));
-			}else if(error == Error::badExecutable || error == Error::eof) {
-				gprs[kHelRegError] = kHelErrNone;
-				gprs[kHelRegOut0] = ENOEXEC;
-				HEL_CHECK(helStoreRegisters(thread.getHandle(), kHelRegsGeneral, &gprs));
-
-				HEL_CHECK(helResume(thread.getHandle()));
-			}else {
-				// Unhandled error, log and bubble up EIO
-				std::cout << "posix: exec: unhandled error from Process::exec, we got: " << (int)error << std::endl;
-				gprs[kHelRegError] = kHelErrNone;
-				gprs[kHelRegOut0] = EIO;
+				gprs[kHelRegOut0] = execErrno;
 				HEL_CHECK(helStoreRegisters(thread.getHandle(), kHelRegsGeneral, &gprs));
 
 				HEL_CHECK(helResume(thread.getHandle()));

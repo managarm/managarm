@@ -284,6 +284,9 @@ void test_permissions(bool useTmpfs) {
 		expect_success(seteuid(otherUid));
 		expect_error(open(coldMissing.c_str(), O_RDONLY), EACCES);
 		expect_error(open(inaccessible.c_str(), O_RDONLY), EACCES);
+		char *const argv[] = {inaccessible.data(), nullptr};
+		char *const envp[] = {nullptr};
+		expect_error(execve(inaccessible.c_str(), argv, envp), EACCES);
 		expect_error(openat(restrictedFd, ".", O_PATH), EACCES);
 		expect_error(openat(restrictedFd, "..", O_PATH), EACCES);
 		expect_error(open((restricted + "/.").c_str(), O_PATH), EACCES);

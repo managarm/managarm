@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <unistd.h>
 #include <iostream>
 
 #include "vfs.hpp"
@@ -216,13 +217,46 @@ loadElfImage(SharedFilePtr file, VmContext *vmContext, uintptr_t base) {
 	co_return info;
 }
 
+namespace {
+
+struct ExecutableFile {
+	SharedFilePtr file;
+	FileStats stats;
+};
+
+async::result<frg::expected<Error, ExecutableFile>>
+openExecutable(const ViewPath &root, const ViewPath &workdir, const std::string &path,
+		Process *process, const FileAccessCredentials &credentials) {
+	PathResolver resolver;
+	resolver.setup(root, workdir, path, process, credentials);
+	auto resolved = co_await resolver.resolve();
+	if(!resolved)
+		co_return resolved.error() | toPosixError;
+
+	auto link = resolver.currentLink();
+	auto node = link->getTarget();
+	if(node->getType() != VfsType::regular)
+		co_return Error::accessDenied;
+	auto stats = FRG_CO_TRY(co_await node->getStats());
+	auto permission = checkAccess(credentials, stats, VfsType::regular, X_OK);
+	if(permission != Error::success)
+		co_return permission;
+
+	auto file = FRG_CO_TRY(co_await node->open(process, resolver.currentView(), std::move(link), semanticRead));
+	assert(file);
+	file->setAccessMode(semanticRead);
+	co_return ExecutableFile{std::move(file), stats};
+}
+
+} // namespace
+
 async::result<frg::expected<Error, ExecuteResult>>
 execute(ViewPath root, ViewPath workdir,
 		std::string path,
 		std::vector<std::string> args, std::vector<std::string> env,
 		std::shared_ptr<VmContext> vmContext, Process *self) {
-	auto execFile = FRG_CO_TRY(co_await open(root, workdir, path, self));
-	assert(execFile); // If open() succeeds, it must return a non-null file.
+	auto credentials = self->threadGroup()->effectiveFileCredentials();
+	auto executable = FRG_CO_TRY(co_await openExecutable(root, workdir, path, self, credentials));
 
 	int nRecursions = 0;
 	while(true) {
@@ -232,7 +266,7 @@ execute(ViewPath root, ViewPath workdir,
 		}
 
 		char shebangPrefix[2];
-		if(!(co_await execFile->readExactly(nullptr, shebangPrefix, 2)))
+		if(!(co_await executable.file->readExactly(nullptr, shebangPrefix, 2)))
 			break;
 		if(shebangPrefix[0] != '#' && shebangPrefix[1] != '!')
 			break;
@@ -245,7 +279,7 @@ execute(ViewPath root, ViewPath workdir,
 			}
 
 			char buffer[128];
-			auto readResult = co_await execFile->readSome(nullptr, buffer, 128, {});
+			auto readResult = co_await executable.file->readSome(nullptr, buffer, 128, {});
 			if (!readResult.has_value()) {
 				std::cout << "posix: Failed to read executable" << std::endl;
 				co_return Error::badExecutable;
@@ -272,8 +306,7 @@ execute(ViewPath root, ViewPath workdir,
 
 		// Linux looks up the interpreter in the current working directory.
 		std::string interpreterPath{beginPath, endPath};
-		auto interpreterFile = FRG_CO_TRY(co_await open(root, workdir, interpreterPath, self));
-		assert(interpreterFile); // If open() succeeds, it must return a non-null file.
+		auto interpreter = FRG_CO_TRY(co_await openExecutable(root, workdir, interpreterPath, self, credentials));
 
 		if(!args.empty()) // Handle exec() without arguments.
 			args.erase(args.begin());
@@ -282,27 +315,24 @@ execute(ViewPath root, ViewPath workdir,
 			args.insert(args.begin(), std::string{beginArg, endArg});
 		args.insert(args.begin(), interpreterPath);
 		path = std::move(interpreterPath);
-		execFile = std::move(interpreterFile);
+		executable = std::move(interpreter);
 		nRecursions++;
 	}
 
-	auto execPreamble = FRG_CO_TRY(co_await parseElfPreamble(execFile));
+	auto execPreamble = FRG_CO_TRY(co_await parseElfPreamble(executable.file));
 	ImageInfo execInfo;
 	if(execPreamble.isPie) {
 		// Unconditionally apply a non-zero base address to PIE objects.
-		execInfo = FRG_CO_TRY(co_await loadElfImage(execFile, vmContext.get(), 0x200000));
+		execInfo = FRG_CO_TRY(co_await loadElfImage(executable.file, vmContext.get(), 0x200000));
 	}else{
-		execInfo = FRG_CO_TRY(co_await loadElfImage(execFile, vmContext.get(), 0));
+		execInfo = FRG_CO_TRY(co_await loadElfImage(executable.file, vmContext.get(), 0));
 	}
 
 	// TODO: Should we really look up the dynamic linker in the current working dir?
-	auto ldsoFile = FRG_CO_TRY(co_await open(root, workdir, execInfo.interpreter, self));
-	assert(ldsoFile); // If open() succeeds, it must return a non-null file.
-	auto ldsoInfo = FRG_CO_TRY(co_await loadElfImage(ldsoFile, vmContext.get(), ldsoBaseAddress));
+	auto ldso = FRG_CO_TRY(co_await openExecutable(root, workdir, execInfo.interpreter, self, credentials));
+	auto ldsoInfo = FRG_CO_TRY(co_await loadElfImage(ldso.file, vmContext.get(), ldsoBaseAddress));
 
-	auto link = execFile->associatedLink();
-	auto stats = FRG_CO_TRY(co_await link->getTarget()->getStats());
-	auto ldsoStats = co_await ldsoFile->associatedLink()->getTarget()->getStats();
+	const auto &stats = executable.stats;
 	bool hasSetuid = stats.mode & S_ISUID;
 	bool hasSetgid = (stats.mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
 	uid_t newUid = hasSetuid ? stats.uid : self->threadGroup()->euid();
@@ -425,6 +455,6 @@ execute(ViewPath root, ViewPath workdir,
 		.savedUid = newUid,
 		.savedGid = newGid,
 		.executableStats = stats,
-		.interpreterStats = ldsoStats ? std::optional{ldsoStats.value()} : std::nullopt
+		.interpreterStats = ldso.stats
 	};
 }
