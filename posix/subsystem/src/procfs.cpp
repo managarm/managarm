@@ -35,6 +35,13 @@ void setProcessOwner(FileStats &stats, ThreadGroup *group, bool directory = fals
 	stats.gid = gid;
 }
 
+void writeStatusIds(std::ostream &stream, ThreadGroup *group) {
+	auto ids = group->credentialIds();
+	// Managarm uses the effective IDs for filesystem access.
+	stream << std::format("Uid:\t{}\t{}\t{}\t{}\n", ids.ruid, ids.euid, ids.suid, ids.euid);
+	stream << std::format("Gid:\t{}\t{}\t{}\t{}\n", ids.rgid, ids.egid, ids.sgid, ids.egid);
+}
+
 FileStats directoryStats(mode_t mode, timespec createdAt, DirectoryOwner owner = {}) {
 	FileStats stats{};
 	stats.mode = mode;
@@ -1020,8 +1027,7 @@ async::result<std::expected<std::string, Error>> ProcessStatusNode::show(Process
 		stream << "PPid: 0\n";
 	}
 	stream << "TracerPid: 0\n"; // We're not being traced, so 0 is fine.
-	stream << "Uid: " << tg->uid() << "\n";
-	stream << "Gid: " << tg->gid() << "\n";
+	writeStatusIds(stream, tg.get());
 	stream << "FDSize: " << fileTableSize << "\n";
 	stream << "Groups: 0\n"; // We don't implement groups yet, so 0 is fine.
 	// Namespace information, unimplemented.
@@ -1124,8 +1130,7 @@ async::result<std::expected<std::string, Error>> StatusNode::show(Process *) {
 		stream << "PPid: 0\n";
 	}
 	stream << "TracerPid: 0\n"; // We're not being traced, so 0 is fine.
-	stream << "Uid: " << p->threadGroup()->uid() << "\n";
-	stream << "Gid: " << p->threadGroup()->gid() << "\n";
+	writeStatusIds(stream, p->threadGroup());
 	stream << "FDSize: " << fileTableSize << "\n";
 	stream << "Groups: 0\n"; // We don't implement groups yet, so 0 is fine.
 	// Namespace information, unimplemented.

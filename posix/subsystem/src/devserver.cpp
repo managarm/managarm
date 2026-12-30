@@ -12,6 +12,7 @@
 #include <protocols/mbus/client.hpp>
 
 #include "device.hpp"
+#include "devices/ttyn.hpp"
 #include "extern_fs.hpp"
 #include "netlink/nl-socket.hpp"
 
@@ -111,13 +112,33 @@ struct HandleDeviceEvent {
 		FRG_CO_TRY(co_await sendResponse(conversation, managarm::devserver::Errors::SUCCESS));
 		co_return {};
 	}
+
+	async::result<std::expected<void, DispatchError>>
+	operator()(managarm::devserver::OpenActiveVtRequest &&,
+			helix::BorrowedDescriptor conversation, bragi::preamble) {
+		auto [control, passthrough] = openActiveVt();
+
+		managarm::devserver::GenericResponse resp;
+		resp.set_error(managarm::devserver::Errors::SUCCESS);
+		auto [sendResp, pushControl, pushPassthrough] = co_await helix_ng::exchangeMsgs(
+			conversation,
+			helix_ng::sendBragiHeadOnly(resp, frg::stl_allocator{}),
+			helix_ng::pushDescriptor(control, kHelRightInvoke | kHelRightManage),
+			helix_ng::pushDescriptor(passthrough, kHelRightInvoke | kHelRightManage)
+		);
+		FRG_CO_TRY(checkClientIpc(sendResp.error()));
+		FRG_CO_TRY(checkClientIpc(pushControl.error()));
+		FRG_CO_TRY(checkClientIpc(pushPassthrough.error()));
+		co_return {};
+	}
 };
 
 async::result<void> serveDeviceEvents() {
 	while(true) {
 		auto res = co_await dispatchRequest<
 			managarm::devserver::EmitUeventRequest,
-			managarm::devserver::InstallNodeRequest
+			managarm::devserver::InstallNodeRequest,
+			managarm::devserver::OpenActiveVtRequest
 		>(eventsLane, HandleDeviceEvent{});
 		if(!res) {
 			if(res.error() == DispatchError::shutdown)

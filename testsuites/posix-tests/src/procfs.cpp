@@ -140,6 +140,44 @@ DEFINE_TEST(procfs_directory_owner_after_reap, ([] {
 	}
 }))
 
+DEFINE_TEST(procfs_status_credential_ids, ([] {
+	if(geteuid() != 0)
+		skip_test("requires permission to set distinct real, effective and saved IDs");
+
+	pid_t child = fork();
+	assert_errno("fork", child >= 0);
+	if(!child) {
+		assert_errno("setresgid", setresgid(2000, 2001, 2002) == 0);
+		assert_errno("setresuid", setresuid(1000, 1001, 1002) == 0);
+
+		auto checkStatus = [](const std::string &path) {
+			std::ifstream stream{path};
+			assert(stream.good());
+			bool foundUid = false;
+			bool foundGid = false;
+			for(std::string line; std::getline(stream, line);) {
+				if(line.starts_with("Uid:")) {
+					assert(line == "Uid:\t1000\t1001\t1002\t1001");
+					foundUid = true;
+				} else if(line.starts_with("Gid:")) {
+					assert(line == "Gid:\t2000\t2001\t2002\t2001");
+					foundGid = true;
+				}
+			}
+			assert(foundUid && foundGid);
+		};
+
+		auto pid = std::to_string(getpid());
+		checkStatus("/proc/" + pid + "/status");
+		checkStatus("/proc/" + pid + "/task/" + pid + "/status");
+		_exit(0);
+	}
+
+	int status;
+	assert_errno("waitpid", waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}));
+
 DEFINE_TEST(procfs_status_after_wait, ([] {
 	pid_t pid = fork();
 	assert(pid >= 0);
