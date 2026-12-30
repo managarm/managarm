@@ -352,7 +352,8 @@ struct Udp4Socket {
 	static async::result<RecvResult> recvmsg(void *obj,
 			helix_ng::CredentialsView creds,
 			uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len) {
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation) {
 		(void) creds;
 
 		using arch::convert_endian;
@@ -364,7 +365,9 @@ struct Udp4Socket {
 		if(self->queue_.empty() && (flags & MSG_DONTWAIT || self->nonBlock_))
 			co_return Error::wouldBlock;
 
-		auto element = co_await self->queue_.async_get();
+		auto element = co_await self->queue_.async_get(cancellation);
+		if(!element)
+			co_return Error::interrupted;
 		self->rcvBudget_.release(element->packet->data.size());
 		auto packet = element->payload();
 		auto copy_size = std::min(packet.size(), len);
@@ -399,7 +402,7 @@ struct Udp4Socket {
 			helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t len,
 			void *addr_ptr, size_t addr_size,
-			std::vector<uint32_t> fds, struct ucred) {
+			std::vector<uint32_t> fds, struct ucred, async::cancellation_token) {
 		(void) creds;
 		(void) flags;
 		(void) fds;

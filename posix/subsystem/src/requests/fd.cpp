@@ -536,7 +536,8 @@ HandleRequest::operator()(managarm::posix::EpollWaitRequest &&req,
 				return async::suspend_indefinitely(c, cancellation);
 			},
 			[&](async::cancellation_token c) {
-				return async::transform(epoll::wait(epfile.get(), events, 16, c),
+				return async::transform(epoll::wait(epfile.get(), events,
+						std::min(req.size(), uint32_t(16)), c),
 						[&](size_t n) { k = n; });
 			}
 		);

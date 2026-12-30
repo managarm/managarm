@@ -543,7 +543,7 @@ async::result<std::expected<size_t, protocols::fs::Error>> Socket::receive_(uint
 }
 
 async::result<std::expected<size_t, protocols::fs::Error>> Socket::send_(uint32_t flags,
-		const void *data, size_t size) {
+		const void *data, size_t size, async::cancellation_token cancellation) {
 	if(flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL))
 		std::println("vsock: Ignoring sendmsg() flags {:#x}", flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL));
 
@@ -600,12 +600,17 @@ async::result<std::expected<size_t, protocols::fs::Error>> Socket::send_(uint32_
 
 		// Do not keep other sockets from sending while we wait for the peer.
 		buffer = {};
-		co_await event_.async_wait_if([&] {
+		auto waited = co_await event_.async_wait_if([&] {
 			std::lock_guard lock{mutex_};
 			return state_ == State::connected && !credit_()
 					&& !(peerShutdown_ & VIRTIO_VSOCK_SHUTDOWN_RCV)
 					&& !(localShutdown_ & VIRTIO_VSOCK_SHUTDOWN_SEND);
-		});
+		}, cancellation);
+		if(!waited) {
+			if(progress)
+				break;
+			co_return std::unexpected{protocols::fs::Error::interrupted};
+		}
 	}
 
 	stack_->device()->flushTx();
@@ -622,7 +627,7 @@ async::result<protocols::fs::ReadResult> Socket::read(void *object,
 async::result<frg::expected<protocols::fs::Error, size_t>> Socket::write(void *object,
 		helix_ng::CredentialsView, const void *data, size_t size) {
 	auto self = static_cast<Socket *>(object);
-	auto result = co_await self->send_(0, data, size);
+	auto result = co_await self->send_(0, data, size, {});
 	if(!result)
 		co_return result.error();
 	co_return result.value();
@@ -630,9 +635,9 @@ async::result<frg::expected<protocols::fs::Error, size_t>> Socket::write(void *o
 
 async::result<protocols::fs::RecvResult> Socket::recvMsg(void *object,
 		helix_ng::CredentialsView, uint32_t flags, void *data, size_t size,
-		void *addrPtr, size_t addrLength, size_t) {
+		void *addrPtr, size_t addrLength, size_t, async::cancellation_token cancellation) {
 	auto self = static_cast<Socket *>(object);
-	auto result = co_await self->receive_(flags, data, size, {});
+	auto result = co_await self->receive_(flags, data, size, cancellation);
 	if(!result)
 		co_return result.error();
 
@@ -646,7 +651,8 @@ async::result<protocols::fs::RecvResult> Socket::recvMsg(void *object,
 
 async::result<frg::expected<protocols::fs::Error, size_t>> Socket::sendMsg(void *object,
 		helix_ng::CredentialsView, uint32_t flags, void *data, size_t size,
-		void *, size_t addrLength, std::vector<uint32_t> fds, struct ucred) {
+		void *, size_t addrLength, std::vector<uint32_t> fds, struct ucred,
+		async::cancellation_token cancellation) {
 	auto self = static_cast<Socket *>(object);
 	if(!fds.empty())
 		co_return protocols::fs::Error::illegalArguments;
@@ -657,7 +663,7 @@ async::result<frg::expected<protocols::fs::Error, size_t>> Socket::sendMsg(void 
 			co_return protocols::fs::Error::alreadyConnected;
 		co_return protocols::fs::Error::notSupported;
 	}
-	auto result = co_await self->send_(flags, data, size);
+	auto result = co_await self->send_(flags, data, size, cancellation);
 	if(!result)
 		co_return result.error();
 	co_return result.value();

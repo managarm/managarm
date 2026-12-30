@@ -112,6 +112,8 @@ public:
 		b->_remote = a->weakFile();
 		a->_currentState = State::connected;
 		b->_currentState = State::connected;
+		a->_outSeq = ++a->_currentSeq;
+		b->_outSeq = ++b->_currentSeq;
 	}
 
 	static void serve(smarter::shared_ptr<OpenFile> file) {
@@ -130,12 +132,17 @@ public:
 			File::defaultPipeLikeSeek}, _currentState{State::null},
 			_currentSeq{1}, _inSeq{0}, _ownerPid{0}, _ownerUid{0}, _ownerGid{0},
 			_passCreds{false}, nonBlock_{nonBlock},
-			_sockpath{}, _nameType{NameType::unnamed}, _isInherited{false}, socktype_{socktype}, socketpair_{socketpair}, listen_{false} {
+			_sockpath{}, _nameType{NameType::unnamed}, _isInherited{false}, owner_{owner}, socktype_{socktype}, socketpair_{socketpair}, listen_{false} {
 		if(credentialProcess) {
 			_ownerPid = credentialProcess->pid();
 			_ownerUid = credentialProcess->threadGroup()->uid();
 			_ownerGid = credentialProcess->threadGroup()->gid();
 		}
+
+		if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+			_errSeq = _currentSeq;
+		else
+			_outSeq = _currentSeq;
 	}
 
 	void handleClose() override {
@@ -148,6 +155,8 @@ public:
 		std::shared_ptr<MountView> bindMount;
 		smarter::shared_ptr<FsNode> bindNode;
 		std::vector<smarter::shared_ptr<OpenFile>> wake;
+		// Closing queued connections hangs up their connectors.
+		std::deque<smarter::shared_ptr<File, FileHandle>> pending;
 		{
 			std::lock_guard lock{unSocketMutex};
 			if (!_isInherited && _nameType == NameType::abstract) {
@@ -170,7 +179,7 @@ public:
 						std::cout << "posix: Remote \e[1;34m" << rf->structName() << "\e[0m" << std::endl;
 					rf->_currentState = State::remoteShutDown;
 					rf->_remote = {};
-					if(socktype_ == SOCK_STREAM) {
+					if(socktype_ != SOCK_DGRAM) {
 						rf->_hupSeq = ++rf->_currentSeq;
 						wake.push_back(std::move(rf));
 					}
@@ -178,11 +187,7 @@ public:
 			}
 			_remote = {};
 
-			// Wake up connectors that wait in our accept queue; they fail with ECONNREFUSED.
-			for(auto &weak : _acceptQueue) {
-				if(auto connector = weak.lock(); connector)
-					wake.push_back(smarter::static_pointer_cast<OpenFile>(std::move(connector)));
-			}
+			pending = std::move(_acceptQueue);
 			_acceptQueue.clear();
 
 			packets = std::move(_recvQueue);
@@ -203,9 +208,7 @@ public:
 		std::optional<timeval> timeout;
 		{
 			std::lock_guard lock{unSocketMutex};
-			auto rf = remote();
-			if(socktype_ == SOCK_STREAM && _recvQueue.empty() && (_currentState == State::remoteShutDown
-					|| (rf && rf->shutdownFlags_ & shutdownWrite)))
+			if(socktype_ == SOCK_STREAM && _recvQueue.empty() && _currentState == State::remoteShutDown)
 				co_return std::unexpected{Error::eof};
 			if(socktype_ == SOCK_STREAM && _currentState != State::connected && _currentState != State::remoteShutDown)
 				co_return std::unexpected{Error::notConnected};
@@ -240,14 +243,18 @@ public:
 						_recvQueue.pop_front();
 					}
 				}else{
+					if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
+						co_return std::unexpected{Error::eof};
+
+					// Also set when the peer shut down writing.
+					if(shutdownFlags_ & shutdownRead)
+						co_return std::unexpected{Error::eof};
+
 					if(nonBlock_) {
 						if(logSockets)
 							std::cout << "posix: UNIX socket would block" << std::endl;
 						co_return std::unexpected{Error::wouldBlock};
 					}
-
-					if(shutdownFlags_ & shutdownRead)
-						co_return std::unexpected{Error::eof};
 				}
 			}
 			if(length)
@@ -263,7 +270,7 @@ public:
 				},
 				async::lambda([&](async::cancellation_token c) -> async::result<void> {
 					co_await _waitWhile([&] {
-						return _recvQueue.empty();
+						return _recvWouldWait();
 					}, c);
 				}),
 				async::lambda([&](async::cancellation_token c) -> async::result<void> {
@@ -328,7 +335,7 @@ public:
 
 	async::result<protocols::fs::RecvResult>
 	recvMsg(Process *process, uint32_t flags, void *data, size_t max_length,
-			void *, size_t, size_t max_ctrl_length) override {
+			void *, size_t, size_t max_ctrl_length, async::cancellation_token ct) override {
 		if((flags & ~(MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_TRUNC | MSG_PEEK))) {
 			std::cout << "posix: Unimplemented flag in un-socket " << std::hex << flags << std::dec << " for pid: " << process->pid() << std::endl;
 		}
@@ -411,7 +418,11 @@ public:
 					if(data_length != returned_length && socktype_ != SOCK_STREAM)
 						reply_flags |= MSG_TRUNC;
 				}else{
-					if(socktype_ == SOCK_STREAM && _currentState == State::remoteShutDown)
+					if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
+						co_return protocols::fs::RecvData{{}, 0, 0, 0};
+
+					// Also set when the peer shut down writing.
+					if(shutdownFlags_ & shutdownRead)
 						co_return protocols::fs::RecvData{{}, 0, 0, 0};
 
 					if((flags & MSG_DONTWAIT) || nonBlock_) {
@@ -419,32 +430,39 @@ public:
 							std::cout << "posix: UNIX socket would block" << std::endl;
 						co_return protocols::fs::Error::wouldBlock;
 					}
-
-					if(shutdownFlags_ & shutdownRead)
-						co_return protocols::fs::RecvData{{}, 0, 0, 0};
 				}
 			}
 			if(haveData)
 				break;
+
+			if(ct.is_cancellation_requested())
+				co_return protocols::fs::Error::interrupted;
 
 			bool timedOut = false;
 			co_await async::race_and_cancel(
 				[&](async::cancellation_token c) { return raceTimeout(timeout, timedOut, c); },
 				[&](async::cancellation_token c) -> async::result<void> {
 					co_await _waitWhile([&] {
-						return _recvQueue.empty();
+						return _recvWouldWait();
 					}, c);
-				}
+				},
+				async::lambda([&](async::cancellation_token c) -> async::result<void> {
+					co_await async::suspend_indefinitely(c, ct);
+				})
 			);
 
-			// Retry if a packet arrived, or if a concurrent reader took the packet
-			// that woke us up.
+			// Retry if a packet arrived, even if the wait was cancelled.
+			// Also retry if a concurrent reader took the packet that woke us up.
 			bool ready;
 			{
 				std::lock_guard lock{unSocketMutex};
 				ready = !_recvQueue.empty();
 			}
-			if(!ready && timedOut)
+			if(ready)
+				continue;
+			if(ct.is_cancellation_requested())
+				co_return protocols::fs::Error::interrupted;
+			if(timedOut)
 				co_return protocols::fs::Error::wouldBlock;
 		}
 
@@ -623,7 +641,9 @@ public:
 				if(remote->_currentState == State::closed)
 					co_return protocols::fs::Error::connectionRefused;
 
-				protocols::fs::utils::handleSoPasscred(remote->_passCreds, ucreds, senderPid, senderUid, senderGid);
+				// Always record the sender: the receiver may enable SO_PASSCRED only after we
+				// queue the packet (e.g., once it accept()s the connection).
+				protocols::fs::utils::handleSoPasscred(true, ucreds, senderPid, senderUid, senderGid);
 
 				// We ignore MSG_DONTWAIT here as we never block anyway.
 
@@ -658,19 +678,22 @@ public:
 		co_return protocols::fs::Error::none;
 	}
 
-	async::result<frg::expected<Error, AcceptResult>> accept(Process *process) override {
-		// Create the new socket up front, it is connected to the queued one below.
-		auto local = smarter::make_shared<OpenFile>(creationOwnership(process), process);
-		local->setupWeakFile(local);
-
-		smarter::shared_ptr<OpenFile> remote;
-		while(!remote) {
+	async::result<frg::expected<Error, AcceptResult>> accept(Process *) override {
+		while(true) {
 			std::optional<timeval> timeout;
 			{
 				std::lock_guard lock{unSocketMutex};
 				if(!listen_)
 					co_return Error::illegalArguments;
-				if(_acceptQueue.empty() && nonBlock_) {
+				// Connections are established by connect(); we only hand them out.
+				if(!_acceptQueue.empty()) {
+					auto file = std::move(_acceptQueue.front());
+					_acceptQueue.pop_front();
+					// Like Linux, accepted sockets inherit SO_PASSCRED from the listener.
+					static_cast<OpenFile *>(file.get())->_passCreds = _passCreds;
+					co_return std::move(file);
+				}
+				if(nonBlock_) {
 					if(logSockets)
 						std::cout << "posix: UNIX socket would block on accept" << std::endl;
 					co_return Error::wouldBlock;
@@ -689,29 +712,10 @@ public:
 			);
 
 			std::lock_guard lock{unSocketMutex};
-			// Concurrent accept()s are woken up by the same connector; the others retry.
-			if(_acceptQueue.empty()) {
-				if(timedOut)
-					co_return Error::wouldBlock;
-				continue;
-			}
-
-			// Connectors leave the queue when they give up, but they might be closed already.
-			auto file = _acceptQueue.front().lock();
-			_acceptQueue.pop_front();
-			if(!file || static_cast<OpenFile *>(file.get())->_currentState != State::null)
-				continue;
-			remote = smarter::static_pointer_cast<OpenFile>(std::move(file));
-
-			local->_sockpath = _sockpath;
-			local->_nameType = _nameType;
-			local->_isInherited = true;
-			connectPair(remote.get(), local.get());
+			// Concurrent accept()s are woken up by the same connection; the others retry.
+			if(_acceptQueue.empty() && timedOut)
+				co_return Error::wouldBlock;
 		}
-
-		remote->_statusBell.raise();
-		OpenFile::serve(local);
-		co_return File::constructHandle(std::move(local));
 	}
 
 	async::result<frg::expected<Error, PollWaitResult>>
@@ -728,11 +732,11 @@ public:
 					co_return Error::fileClosed;
 				sequence = _currentSeq;
 
-				// Listening sockets cannot be written to; otherwise, for now
-				// making sockets always writable is sufficient.
 				edges = 0;
-				if (!listen_)
+				if (_outSeq > past_seq)
 					edges |= EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+				if (_errSeq > past_seq)
+					edges |= EPOLLERR;
 				if (socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
 					if (_hupSeq > past_seq)
 						edges |= EPOLLHUP | EPOLLIN | EPOLLRDNORM;
@@ -741,8 +745,8 @@ public:
 				if (_inSeq > past_seq)
 					edges |= EPOLLIN | EPOLLRDNORM;
 
-				if (shutdownFlags_ & shutdownRead)
-					edges |= EPOLLRDHUP;
+				if (_shutdownSeq > past_seq)
+					edges |= _shutdownPollEvents();
 			}
 
 			if (edges & mask)
@@ -765,17 +769,14 @@ public:
 	async::result<frg::expected<Error, PollStatusResult>>
 	pollStatus(Process *) override {
 		std::lock_guard lock{unSocketMutex};
-		int events = 0;
-		if(!listen_)
-			events |= EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+		int events = _writePollEvents();
 		if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
 			if(_currentState == State::remoteShutDown)
 				events |= EPOLLHUP | EPOLLIN | EPOLLRDNORM;
 		}
 		if(!_acceptQueue.empty() || !_recvQueue.empty())
 			events |= EPOLLIN | EPOLLRDNORM;
-		if(shutdownFlags_ & shutdownRead)
-			events |= EPOLLRDHUP;
+		events |= _shutdownPollEvents();
 
 		co_return PollStatusResult{_currentSeq, events};
 	}
@@ -821,6 +822,7 @@ public:
 			auto res = abstractSocketsBindMap.emplace(path, this);
 			if(!res.second)
 				co_return protocols::fs::Error::addressInUse;
+			_setOwnerCredentials(process);
 			_nameType = nameType;
 			_sockpath = std::move(path);
 			co_return protocols::fs::Error::none;
@@ -867,6 +869,7 @@ public:
 			auto res = globalBindMap.insert({node->getTarget().get(), this});
 			if(!res.second)
 				co_return protocols::fs::Error::addressInUse;
+			_setOwnerCredentials(process);
 			_bindNode = node->getTarget();
 			_bindMount = resolver.currentView();
 			_nameType = nameType;
@@ -888,12 +891,18 @@ public:
 		if (sa.sun_family == AF_UNSPEC) {
 			// POSIX 1003.1-2024: If the sa_family member of address is AF_UNSPEC,
 			// the socket's peer address shall be reset.
-			std::lock_guard lock{unSocketMutex};
-			// A concurrent close wins; closed sockets must stay closed.
-			if(_currentState == State::closed)
-				co_return protocols::fs::Error::illegalArguments;
-			_currentState = State::null;
-			_remote = {};
+			{
+				std::lock_guard lock{unSocketMutex};
+				// A concurrent close wins; closed sockets must stay closed.
+				if(_currentState == State::closed)
+					co_return protocols::fs::Error::illegalArguments;
+				_currentState = State::null;
+				_remote = {};
+				// Unconnected connection-mode sockets report EPOLLERR
+				if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+					_errSeq = ++_currentSeq;
+			}
+			_statusBell.raise();
 			co_return protocols::fs::Error::none;
 		} else if(sa.sun_family != AF_UNIX) {
 			co_return protocols::fs::Error::illegalArguments;
@@ -968,7 +977,18 @@ public:
 private:
 	// Connects to a bound socket.
 	async::result<protocols::fs::Error> _connectTo(smarter::shared_ptr<OpenFile> server) {
-		std::optional<timeval> timeout;
+		// For connection-mode sockets, the server side of the connection is created right away,
+		// such that connect() completes before accept() is called (and data can be sent).
+		// If we fail, dropping the handle closes it again (after releasing the lock).
+		smarter::shared_ptr<File, FileHandle> peerHandle;
+		smarter::shared_ptr<OpenFile> peer;
+		if(socktype_ != SOCK_DGRAM) {
+			peer = smarter::make_shared<OpenFile>(server->owner_, nullptr, false, socktype_);
+			peer->setupWeakFile(peer);
+			OpenFile::serve(peer);
+			peerHandle = File::constructHandle(peer);
+		}
+
 		{
 			std::lock_guard lock{unSocketMutex};
 			// A concurrent close wins; closed sockets must stay closed.
@@ -988,33 +1008,33 @@ private:
 				co_return protocols::fs::Error::none;
 			}
 
-			server->_acceptQueue.push_back(weakFile());
+			if(!server->listen_)
+				co_return protocols::fs::Error::connectionRefused;
+			// A concurrent connect() may have won.
+			if(_currentState != State::null)
+				co_return protocols::fs::Error::alreadyConnected;
+
+			peer->_sockpath = server->_sockpath;
+			peer->_nameType = server->_nameType;
+			peer->_isInherited = true;
+			peer->_ownerPid = server->_ownerPid;
+			peer->_ownerUid = server->_ownerUid;
+			peer->_ownerGid = server->_ownerGid;
+			connectPair(this, peer.get());
+
+			server->_acceptQueue.push_back(std::move(peerHandle));
 			server->_inSeq = ++server->_currentSeq;
-			timeout = sendTimeout_;
 		}
 		server->_statusBell.raise();
+		_statusBell.raise();
+		co_return protocols::fs::Error::none;
+	}
 
-		bool timedOut = false;
-		co_await async::race_and_cancel(
-			async::lambda([&](async::cancellation_token c) { return raceTimeout(timeout, timedOut, c); }),
-			async::lambda([&](async::cancellation_token c) -> async::result<void> {
-				co_await _waitWhile([&] {
-					return _currentState == State::null && server->_currentState != State::closed;
-				}, c);
-			})
-		);
-
-		std::lock_guard lock{unSocketMutex};
-		if(_currentState == State::connected)
-			co_return protocols::fs::Error::none;
-
-		// Leave the accept queue unless accept() already removed us.
-		std::erase_if(server->_acceptQueue, [&] (const smarter::weak_ptr<File> &weak) {
-			return weak.lock().get() == this;
-		});
-		if(server->_currentState == State::closed)
-			co_return protocols::fs::Error::connectionRefused;
-		co_return protocols::fs::Error::wouldBlock;
+	// Must be called with unSocketMutex held.
+	void _setOwnerCredentials(Process *process) {
+		_ownerPid = process->pid();
+		_ownerUid = process->threadGroup()->uid();
+		_ownerGid = process->threadGroup()->gid();
 	}
 
 	// Waits until cond() (which is evaluated with unSocketMutex held) becomes false.
@@ -1029,6 +1049,44 @@ private:
 			if(!co_await _statusBell.async_wait_if(locked, c))
 				co_return;
 		}
+	}
+
+	// Returns whether a receive has to wait: there is no data and no EOF to report.
+	// Must be called with unSocketMutex held.
+	bool _recvWouldWait() {
+		if(!_recvQueue.empty())
+			return false;
+		if(socktype_ != SOCK_DGRAM && _currentState == State::remoteShutDown)
+			return false;
+		if(shutdownFlags_ & shutdownRead)
+			return false;
+		return true;
+	}
+
+	// Returns the level-triggered poll events that concern writing.
+	// Must be called with unSocketMutex held.
+	int _writePollEvents() {
+		// Listening sockets cannot be written to.
+		if(listen_)
+			return 0;
+		// Writes to unconnected connection-mode sockets fail with ENOTCONN.
+		if((socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET)
+				&& _currentState == State::null)
+			return EPOLLERR;
+		// For now making sockets always writable is sufficient.
+		return EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+	}
+
+	// Like Linux, reads return EOF once reading is shut down, either by us or by the
+	// peer shutting down writing, and the connection hangs up once both directions are.
+	// Must be called with unSocketMutex held.
+	int _shutdownPollEvents() {
+		int events = 0;
+		if(shutdownFlags_ & shutdownRead)
+			events |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+		if((shutdownFlags_ & (shutdownRead | shutdownWrite)) == (shutdownRead | shutdownWrite))
+			events |= EPOLLHUP;
+		return events;
 	}
 
 	// Returns the peer, or null if there is none.
@@ -1047,28 +1105,51 @@ private:
 public:
 
 	async::result<protocols::fs::Error> shutdown(int how) override {
+		smarter::shared_ptr<OpenFile> peer;
 		{
 			std::lock_guard lock{unSocketMutex};
 			if(_currentState != State::connected)
 				co_return protocols::fs::Error::notConnected;
 
+			int flags;
 			if(how == SHUT_RD) {
-				shutdownFlags_ |= shutdownRead;
+				flags = shutdownRead;
 			} else if(how == SHUT_WR) {
-				shutdownFlags_ |= shutdownWrite;
+				flags = shutdownWrite;
 			} else if(how == SHUT_RDWR) {
-				shutdownFlags_ |= shutdownRead | shutdownWrite;
+				flags = shutdownRead | shutdownWrite;
 			} else {
 				std::println("posix: unexpected how={} for un-socket shutdown", how);
 				co_return protocols::fs::Error::illegalArguments;
 			}
 
-			// pollWait() reports EPOLLRDHUP from the flags but only waits on the sequence.
-			if(shutdownFlags_ & shutdownRead)
-				++_currentSeq;
+			if((shutdownFlags_ | flags) != shutdownFlags_) {
+				shutdownFlags_ |= flags;
+				_shutdownSeq = ++_currentSeq;
+			}
+
+			// Like Linux, shutting down one direction of a connection also shuts down
+			// the opposite direction on the peer: it reads EOF once we stop writing,
+			// and its writes fail with EPIPE once we stop reading.
+			if(socktype_ == SOCK_STREAM || socktype_ == SOCK_SEQPACKET) {
+				if(auto rf = remote(); rf && rf->remote().get() == this) {
+					int peerFlags = 0;
+					if(flags & shutdownRead)
+						peerFlags |= shutdownWrite;
+					if(flags & shutdownWrite)
+						peerFlags |= shutdownRead;
+					if((rf->shutdownFlags_ | peerFlags) != rf->shutdownFlags_) {
+						rf->shutdownFlags_ |= peerFlags;
+						rf->_shutdownSeq = ++rf->_currentSeq;
+						peer = std::move(rf);
+					}
+				}
+			}
 		}
 
 		_statusBell.raise();
+		if(peer)
+			peer->_statusBell.raise();
 
 		co_return protocols::fs::Error::none;
 	}
@@ -1114,7 +1195,7 @@ public:
 			{
 				std::lock_guard lock{unSocketMutex};
 				auto rf = remote();
-				if(rf && ((_currentState == State::connected && socktype_ == SOCK_STREAM) || socketpair_)) {
+				if(rf && ((_currentState == State::connected && socktype_ != SOCK_DGRAM) || socketpair_)) {
 					creds.pid = rf->_ownerPid;
 					creds.uid = rf->_ownerUid;
 					creds.gid = rf->_ownerGid;
@@ -1330,10 +1411,19 @@ private:
 	uint64_t _hupSeq = 0;
 	// Protected by unSocketMutex.
 	uint64_t _inSeq;
-
-	// Sockets whose connect() waits for us to accept() them.
+	// Sequence numbers of the last time that _writePollEvents() started to report
+	// EPOLLOUT and EPOLLERR, respectively.
 	// Protected by unSocketMutex.
-	std::deque<smarter::weak_ptr<File>> _acceptQueue;
+	uint64_t _outSeq = 0;
+	// Protected by unSocketMutex.
+	uint64_t _errSeq = 0;
+	// Sequence number of the last change to shutdownFlags_.
+	// Protected by unSocketMutex.
+	uint64_t _shutdownSeq = 0;
+
+	// Connections that are established but not accepted yet.
+	// Protected by unSocketMutex.
+	std::deque<smarter::shared_ptr<File, FileHandle>> _acceptQueue;
 
 	// The actual receive queue of the socket.
 	// Protected by unSocketMutex.
@@ -1372,6 +1462,10 @@ private:
 
 	// Protected by unSocketMutex.
 	bool _isInherited;
+
+	// Ownership of the socket file; accepted sockets inherit it from the listener.
+	// Immutable.
+	CreationOwnership owner_;
 
 	// Immutable.
 	int32_t socktype_;

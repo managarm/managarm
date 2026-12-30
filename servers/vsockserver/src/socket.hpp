@@ -150,10 +150,12 @@ private:
 	static async::result<void> setFileFlags(void *object, int flags);
 	static async::result<protocols::fs::RecvResult> recvMsg(void *object,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t size,
-			void *addrPtr, size_t addrLength, size_t maxCtrlLength);
+			void *addrPtr, size_t addrLength, size_t maxCtrlLength,
+			async::cancellation_token cancellation);
 	static async::result<frg::expected<protocols::fs::Error, size_t>> sendMsg(void *object,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t size,
-			void *addrPtr, size_t addrLength, std::vector<uint32_t> fds, struct ucred ucreds);
+			void *addrPtr, size_t addrLength, std::vector<uint32_t> fds, struct ucred ucreds,
+			async::cancellation_token cancellation);
 	static async::result<frg::expected<protocols::fs::Error, size_t>> peername(void *object,
 			void *addrPtr, size_t maxAddrLength);
 	static async::result<frg::expected<protocols::fs::Error>> setSocketOption(void *object,
@@ -167,7 +169,7 @@ private:
 	async::result<std::expected<size_t, protocols::fs::Error>> receive_(uint32_t flags,
 			void *data, size_t size, async::cancellation_token cancellation);
 	async::result<std::expected<size_t, protocols::fs::Error>> send_(uint32_t flags,
-			const void *data, size_t size);
+			const void *data, size_t size, async::cancellation_token cancellation);
 
 	VsockStack *stack_;
 	smarter::weak_ptr<Socket> holder_;

@@ -70,11 +70,21 @@ struct HandleFileRequest {
 	template <typename Message>
 	requires std::same_as<Message, managarm::fs::ReadRequest>
 			|| std::same_as<Message, managarm::fs::FilePollRequest>
+			|| std::same_as<Message, managarm::fs::RecvMsgRequest>
+			|| std::same_as<Message, managarm::fs::SendMsgRequest>
 	async::result<std::expected<void, DispatchError>>
 	admit(Message &req, helix::BorrowedDescriptor conversation, bragi::preamble preamble) {
 		id = preamble.id();
+
+		if constexpr (Message::has_tail) {
+			auto tailRes = co_await dispatchTail(req, conversation, preamble);
+			if(!tailRes)
+				co_return std::unexpected(tailRes.error());
+		}
+
 		logBragiRequest(req);
 
+		// Clients send the credentials right after the head (and before any tail).
 		auto [extract_creds] = co_await helix_ng::exchangeMsgs(
 			conversation,
 			helix_ng::extractCredentials()
@@ -746,18 +756,8 @@ struct HandleFileRequest {
 
 	async::result<std::expected<void, DispatchError>>
 	operator()(managarm::fs::RecvMsgRequest &&req, helix::BorrowedDescriptor conversation,
-			bragi::preamble preamble, smarter::shared_ptr<void> file,
+			bragi::preamble, smarter::shared_ptr<void> file,
 			const FileOperations *file_ops) {
-		id = preamble.id();
-		logBragiRequest(req);
-
-
-		auto [extract_creds] = co_await helix_ng::exchangeMsgs(
-			conversation,
-			helix_ng::extractCredentials()
-		);
-		FRG_CO_TRY(checkClientIpc(extract_creds.error()));
-
 		if(!file_ops->recvMsg) {
 			managarm::fs::SvrResponse resp;
 			resp.set_error(managarm::fs::Errors::ILLEGAL_OPERATION_TARGET);
@@ -778,10 +778,10 @@ struct HandleFileRequest {
 		addr.resize(req.addr_size());
 
 		auto result = co_await file_ops->recvMsg(file.get(),
-			extract_creds.credentials(), req.flags(),
+			creds, req.flags(),
 			buffer.data(), buffer.size(),
 			addr.data(), addr.size(),
-			req.ctrl_size());
+			req.ctrl_size(), cancelEvent);
 
 		managarm::fs::RecvMsgReply resp;
 
@@ -823,27 +823,18 @@ struct HandleFileRequest {
 
 	async::result<std::expected<void, DispatchError>>
 	operator()(managarm::fs::SendMsgRequest &&req, helix::BorrowedDescriptor conversation,
-			bragi::preamble preamble, smarter::shared_ptr<void> file,
+			bragi::preamble, smarter::shared_ptr<void> file,
 			const FileOperations *file_ops) {
-		id = preamble.id();
-
-		auto tailRes = co_await dispatchTail(req, conversation, preamble);
-		if(!tailRes)
-			co_return std::unexpected(tailRes.error());
-		logBragiRequest(req);
-
 		std::vector<uint8_t> buffer;
 		buffer.resize(req.size());
 
 		struct sockaddr_storage addr_buf = {};
-		auto [recv_data, extract_creds, recv_addr] = co_await helix_ng::exchangeMsgs(
+		auto [recv_data, recv_addr] = co_await helix_ng::exchangeMsgs(
 			conversation,
 			helix_ng::recvBuffer(buffer.data(), buffer.size()),
-			helix_ng::extractCredentials(),
 			helix_ng::recvBuffer(&addr_buf, sizeof(addr_buf))
 		);
 		FRG_CO_TRY(checkClientIpc(recv_data.error()));
-		FRG_CO_TRY(checkClientIpc(extract_creds.error()));
 
 		// The address length is picked by the client, hence do not trust it.
 		if(recv_addr.error() == kHelErrBufferTooSmall) {
@@ -886,10 +877,10 @@ struct HandleFileRequest {
 		}
 
 		auto res = co_await file_ops->sendMsg(file.get(),
-			extract_creds.credentials(), req.flags(),
+			creds, req.flags(),
 			buffer.data(), recv_data.actualLength(),
 			&addr_buf, recv_addr.actualLength(),
-			std::move(files), ucreds);
+			std::move(files), ucreds, cancelEvent);
 
 		managarm::fs::SendMsgReply resp;
 

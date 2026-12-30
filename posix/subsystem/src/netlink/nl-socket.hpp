@@ -53,7 +53,8 @@ public:
 
 	async::result<protocols::fs::RecvResult>
 	recvMsg(Process *, uint32_t flags, void *data, size_t max_length,
-			void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length) override;
+			void *addr_ptr, size_t max_addr_length, size_t max_ctrl_length,
+			async::cancellation_token ct) override;
 
 	async::result<frg::expected<protocols::fs::Error, size_t>>
 	sendMsg(Process *process, uint32_t flags,

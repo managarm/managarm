@@ -65,7 +65,8 @@ struct IcmpSocket {
 	static async::result<RecvResult> recvmsg(void *obj,
 			helix_ng::CredentialsView creds,
 			uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len) {
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation) {
 		using arch::endian, arch::convert_endian;
 		(void) creds;
 		(void) flags;
@@ -79,7 +80,9 @@ struct IcmpSocket {
 		if(self->queue_.empty() && flags & MSG_DONTWAIT)
 			co_return Error::wouldBlock;
 
-		auto element = co_await self->queue_.async_get();
+		auto element = co_await self->queue_.async_get(cancellation);
+		if(!element)
+			co_return Error::interrupted;
 		self->rcvBudget_.release(element->packet->data.size());
 
 		auto copySize = std::min(element->payload().size(), len);
@@ -134,7 +137,7 @@ struct IcmpSocket {
 			helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t len,
 			void *addr_ptr, size_t addr_size,
-			std::vector<uint32_t> fds, struct ucred) {
+			std::vector<uint32_t> fds, struct ucred, async::cancellation_token) {
 		using arch::endian;
 		(void) creds;
 		(void) flags;

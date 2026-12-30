@@ -468,8 +468,8 @@ struct Tcp4Socket {
 	}
 
 	static async::result<protocols::fs::ReadResult> read(void *object, helix_ng::CredentialsView creds,
-			void *data, size_t size, async::cancellation_token) {
-		auto result = co_await recvMsg(object, creds, 0, data, size, nullptr, 0, {});
+			void *data, size_t size, async::cancellation_token cancellation) {
+		auto result = co_await recvMsg(object, creds, 0, data, size, nullptr, 0, {}, cancellation);
 		if(auto e = std::get_if<protocols::fs::Error>(&result); e)
 			co_return std::unexpected{*e};
 		co_return std::get<protocols::fs::RecvData>(result).dataLength;
@@ -477,13 +477,14 @@ struct Tcp4Socket {
 
 	static async::result<frg::expected<protocols::fs::Error, size_t>> write(void *object, helix_ng::CredentialsView creds,
 			const void *data, size_t size) {
-		co_return co_await sendMsg(object, creds, 0, const_cast<void *>(data), size, nullptr, 0, {}, {});
+		co_return co_await sendMsg(object, creds, 0, const_cast<void *>(data), size, nullptr, 0, {}, {}, {});
 	}
 
 	static async::result<protocols::fs::RecvResult> recvMsg(void *object,
 			helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t size,
-			void *addrPtr, size_t addrLength, size_t max_ctrl_len) {
+			void *addrPtr, size_t addrLength, size_t max_ctrl_len,
+			async::cancellation_token cancellation) {
 		(void) creds;
 		(void) max_ctrl_len;
 
@@ -505,9 +506,12 @@ struct Tcp4Socket {
 					co_return protocols::fs::Error::wouldBlock;
 				auto raised = co_await helix::withTimeout([&](async::cancellation_token ct) {
 					return self->inEvent_.async_wait(ct);
-				}, deadline);
-				if(!raised)
+				}, deadline, cancellation);
+				if(!raised) {
+					if(cancellation.is_cancellation_requested())
+						co_return protocols::fs::Error::interrupted;
 					co_return protocols::fs::Error::wouldBlock;
+				}
 				continue;
 			}
 			size_t chunk = std::min(available, size - progress);
@@ -532,7 +536,8 @@ struct Tcp4Socket {
 			helix_ng::CredentialsView creds, uint32_t flags,
 			void *data, size_t size,
 			void *addrPtr, size_t addrSize,
-			std::vector<uint32_t> fds, struct ucred) {
+			std::vector<uint32_t> fds, struct ucred,
+			async::cancellation_token cancellation) {
 		(void) creds;
 		(void) flags;
 		(void) addrPtr;
@@ -554,10 +559,12 @@ struct Tcp4Socket {
 				if(!self->nonBlock_)
 					settled = co_await helix::withTimeout([&](async::cancellation_token ct) {
 						return self->settleEvent_.async_wait(ct);
-					}, deadline);
+					}, deadline, cancellation);
 				if(!settled) {
 					if(progress)
 						break;
+					if(cancellation.is_cancellation_requested())
+						co_return protocols::fs::Error::interrupted;
 					co_return protocols::fs::Error::wouldBlock;
 				}
 				continue;

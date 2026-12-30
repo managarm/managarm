@@ -153,7 +153,8 @@ async::result<frg::expected<protocols::fs::Error, size_t>> RawSocket::write(void
 
 async::result<protocols::fs::RecvResult> RawSocket::recvmsg(void *obj,
 			helix_ng::CredentialsView creds, uint32_t flags, void *data, size_t len,
-			void *addr_buf, size_t addr_size, size_t max_ctrl_len) {
+			void *addr_buf, size_t addr_size, size_t max_ctrl_len,
+			async::cancellation_token cancellation) {
 	(void) creds;
 	(void) flags;
 	(void) addr_buf;
@@ -161,8 +162,9 @@ async::result<protocols::fs::RecvResult> RawSocket::recvmsg(void *obj,
 
 	auto self = static_cast<RawSocket *>(obj);
 
-	auto element = co_await self->queue_.async_get();
-	assert(element);
+	auto element = co_await self->queue_.async_get(cancellation);
+	if(!element)
+		co_return protocols::fs::Error::interrupted;
 	self->rcvBudget_.release(element->buffer.size());
 
 	size_t data_len = std::min(len, element->buffer.size());
