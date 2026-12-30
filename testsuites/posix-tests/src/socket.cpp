@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -19,6 +20,8 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <frg/scope_exit.hpp>
 
 #include "testsuite.hpp"
 
@@ -357,6 +360,51 @@ DEFINE_TEST(socket_msg_fd_truncation, ([] {
 	} else {
 		printf("no control data received\n");
 	}
+}));
+
+DEFINE_TEST(socket_path_write_permissions, ([] {
+	char dir[] = "/tmp/posix-tests-socket-perms-XXXXXX";
+	assert(mkdtemp(dir));
+	sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+	int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/socket", dir);
+	assert(length > 0 && static_cast<size_t>(length) < sizeof(address.sun_path));
+	auto addr = reinterpret_cast<const sockaddr *>(&address);
+	frg::scope_exit cleanup{[&] {
+		unlink(address.sun_path);
+		rmdir(dir);
+	}};
+
+	constexpr uid_t unprivilegedUid = 65534;
+	if(geteuid() == 0)
+		assert(chown(dir, unprivilegedUid, -1) == 0);
+	pid_t child = fork();
+	assert(child >= 0);
+	if(!child) {
+		if(geteuid() == 0)
+			assert(setuid(unprivilegedUid) == 0);
+		int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+		int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+		assert(receiver >= 0 && sender >= 0);
+		assert(bind(receiver, addr, sizeof(address)) == 0);
+
+		assert(chmod(address.sun_path, 0400) == 0);
+		assert(connect(sender, addr, sizeof(address)) == -1 && errno == EACCES);
+		assert(sendto(sender, "x", 1, 0, addr, sizeof(address)) == -1 && errno == EACCES);
+
+		assert(chmod(address.sun_path, 0200) == 0);
+		assert(sendto(sender, "x", 1, 0, addr, sizeof(address)) == 1);
+		assert(connect(sender, addr, sizeof(address)) == 0);
+
+		assert(chmod(address.sun_path, 0400) == 0);
+		assert(send(sender, "x", 1, 0) == 1);
+		assert(sendto(sender, "x", 1, 0, addr, sizeof(address)) == -1 && errno == EACCES);
+		_exit(0);
+	}
+
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }));
 
 DEFINE_TEST(socket_connect_dgram, ([] {

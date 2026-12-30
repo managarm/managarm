@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 #include <iostream>
 #include <mutex>
 #include <print>
@@ -59,6 +60,26 @@ std::array<int, 3> supportedSocketTypes = {
 	SOCK_DGRAM,
 	SOCK_SEQPACKET,
 };
+
+static async::result<frg::expected<protocols::fs::Error, smarter::shared_ptr<FsNode>>>
+resolveSocketPath(Process *process, std::string path) {
+	auto fsContext = process->fsContext();
+	if(!fsContext)
+		co_return protocols::fs::Error::noSuchProcess;
+	PathResolver resolver;
+	resolver.setup(fsContext->getRoot(), fsContext->getWorkingDirectory(), std::move(path), process);
+	auto resolved = co_await resolver.resolve();
+	if(!resolved)
+		co_return resolved.error();
+	auto link = resolver.currentLink();
+	if(!link)
+		co_return protocols::fs::Error::fileNotFound;
+	auto node = link->getTarget();
+	auto permission = co_await checkNodeAccess(resolver.accessCredentials(), *node, W_OK);
+	if(permission != Error::success)
+		co_return permission | protocols::fs::toFsProtoError;
+	co_return node;
+}
 
 struct Packet {
 	// Sender process information.
@@ -540,20 +561,7 @@ public:
 			} else {
 				path.resize(strnlen(sa.sun_path, addr_length - offsetof(sockaddr_un, sun_path)));
 				memcpy(path.data(), sa.sun_path, strnlen(sa.sun_path, addr_length - offsetof(sockaddr_un, sun_path)));
-				PathResolver resolver;
-				auto fsContext = process->fsContext();
-				if(!fsContext)
-					co_return protocols::fs::Error::noSuchProcess;
-				resolver.setup(fsContext->getRoot(),
-						fsContext->getWorkingDirectory(), std::move(path), process);
-				auto resolveResult = co_await resolver.resolve();
-				if(!resolveResult) {
-					co_return resolveResult.error();
-				}
-				assert(resolveResult);
-				if(!resolver.currentLink())
-					co_return protocols::fs::Error::fileNotFound;
-				pathNode = resolver.currentLink()->getTarget();
+				pathNode = FRG_CO_TRY(co_await resolveSocketPath(process, std::move(path)));
 			}
 		}
 
@@ -927,22 +935,8 @@ public:
 		}
 
 		smarter::shared_ptr<FsNode> node;
-		if (sa.sun_path[0] != '\0') {
-			PathResolver resolver;
-			auto fsContext = process->fsContext();
-			if(!fsContext)
-				co_return protocols::fs::Error::noSuchProcess;
-			resolver.setup(fsContext->getRoot(),
-					fsContext->getWorkingDirectory(), path, process);
-			auto resolveResult = co_await resolver.resolve();
-			if(!resolveResult) {
-				co_return resolveResult.error();
-			}
-			assert(resolveResult);
-			if(!resolver.currentLink())
-				co_return protocols::fs::Error::fileNotFound;
-			node = resolver.currentLink()->getTarget();
-		}
+		if(sa.sun_path[0] != '\0')
+			node = FRG_CO_TRY(co_await resolveSocketPath(process, std::move(path)));
 
 		auto ownerPid = process->pid();
 		auto ownerUid = process->threadGroup()->uid();
