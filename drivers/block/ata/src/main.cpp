@@ -385,7 +385,9 @@ async::result<void> Controller::_performRequest(Request *request) {
 	assert(!(request->sector & ~((size_t(1) << 48) - 1)));
 	assert(request->numSectors <= 255);
 
-	_ioSpace.store(regs::outDevice, kDeviceLba);
+	// Without 48-bit LBA, the device register holds the upper bits of the sector.
+	uint8_t upperLba = _supportsLBA48 ? 0 : (request->sector >> 24) & 0x0F;
+	_ioSpace.store(regs::outDevice, kDeviceLba | upperLba);
 	// TODO: There should be a 400ns delay after drive selection.
 
 	if (request->type == RequestType::flush) {
