@@ -13,7 +13,7 @@ pub const NUM_ISA_IRQS: usize = 16;
 /// ISA IRQs that we configure upfront, i.e., before any driver claims them.
 ///
 /// TODO: This is a hack. We assume that HPET will use legacy replacement.
-const PRECONFIGURED_ISA_IRQS: [u32; 5] = [0, 1, 4, 12, 14];
+const PRECONFIGURED_ISA_IRQS: [u32; 4] = [0, 1, 4, 12];
 
 /// The GSI that an ISA IRQ is wired to, and how the interrupt controller drives it.
 #[derive(Clone, Copy)]
