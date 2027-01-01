@@ -1,6 +1,5 @@
-use std::collections::BTreeMap;
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use managarm::hw::Error as HwError;
@@ -9,22 +8,18 @@ use managarm::mbus::{EntityManager, Properties, create_entity};
 use managarm::svrctl::hardware_access_handle;
 
 use crate::entity::{serve_entity_lanes, string};
+use crate::leak;
 use crate::uacpi::namespace::{self, IterationDecision, NamespaceNode};
 use crate::uacpi::resources::Resource;
 use crate::uacpi::runtime::{self, Aml};
-use crate::{EXPECT_LOCK, leak};
 
 pub struct NodeObject {
     node: NamespaceNode,
-    irq_objects: Mutex<BTreeMap<usize, &'static hel::Handle>>,
 }
 
 impl NodeObject {
     pub fn new(node: NamespaceNode) -> NodeObject {
-        NodeObject {
-            node,
-            irq_objects: Mutex::new(BTreeMap::new()),
-        }
+        NodeObject { node }
     }
 }
 
@@ -135,24 +130,12 @@ impl AcpiObject for NodeObject {
         Ok(hel::access_io(hardware_access_handle(), &ports)?)
     }
 
-    async fn access_irq(&self, index: usize) -> managarm::hw::Result<&hel::Handle> {
-        if let Some(&object) = self.irq_objects.lock().expect(EXPECT_LOCK).get(&index) {
-            return Ok(object);
-        }
-
+    async fn access_irq(&self, index: usize) -> managarm::hw::Result<hel::Handle> {
         let node = self.node;
         let irq = runtime::run(move |aml| find_irq(aml, node, index)).await?;
         let gsi = resolve_irq_to_gsi(irq);
-
-        // Another request for the same IRQ may have completed while _CRS was evaluated.
-        let mut objects = self.irq_objects.lock().expect(EXPECT_LOCK);
-        if let Some(&object) = objects.get(&index) {
-            return Ok(object);
-        }
         let pin = hel::access_irq_by_gsi(hardware_access_handle(), u64::from(gsi))?;
-        let object = leak(hel::handle_irq(&pin)?);
-        objects.insert(index, object);
-        Ok(object)
+        Ok(hel::handle_irq(&pin)?)
     }
 }
 
