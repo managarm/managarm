@@ -47,15 +47,15 @@ fn irq_list(resource: &Resource) -> Option<Vec<u32>> {
     }
 }
 
-fn resolve_irq_to_gsi(irq: u32) -> u32 {
+/// Returns a new IRQ object for an interrupt of the platform's interrupt controller.
+fn handle_platform_irq(irq: u32) -> hel::Result<hel::Handle> {
     #[cfg(target_arch = "x86_64")]
-    {
-        crate::isa::resolve_isa_irq(irq).gsi
+    if irq < crate::isa::NUM_ISA_IRQS as u32 {
+        return crate::isa::handle_isa_irq(irq);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        irq
-    }
+
+    let pin = hel::access_irq_by_gsi(hardware_access_handle(), u64::from(irq))?;
+    hel::handle_irq(&pin)
 }
 
 fn collect_resources(aml: Aml, node: NamespaceNode) -> Option<AcpiResources> {
@@ -133,9 +133,7 @@ impl AcpiObject for NodeObject {
     async fn access_irq(&self, index: usize) -> managarm::hw::Result<hel::Handle> {
         let node = self.node;
         let irq = runtime::run(move |aml| find_irq(aml, node, index)).await?;
-        let gsi = resolve_irq_to_gsi(irq);
-        let pin = hel::access_irq_by_gsi(hardware_access_handle(), u64::from(gsi))?;
-        Ok(hel::handle_irq(&pin)?)
+        Ok(handle_platform_irq(irq)?)
     }
 }
 

@@ -8,7 +8,7 @@ use crate::irq::system_irq;
 use crate::uacpi::table::Table;
 
 /// Number of IRQs of the ISA bus.
-const NUM_ISA_IRQS: usize = 16;
+pub const NUM_ISA_IRQS: usize = 16;
 
 /// ISA IRQs that we configure upfront, i.e., before any driver claims them.
 ///
@@ -106,6 +106,13 @@ pub fn resolve_isa_irq(irq: u32) -> IsaIrq {
         .copied()
         .flatten()
         .unwrap_or_else(|| IsaIrq::identity(irq))
+}
+
+/// Returns a new IRQ object for an ISA IRQ.
+pub fn handle_isa_irq(irq: u32) -> hel::Result<hel::Handle> {
+    let line = resolve_isa_irq(irq);
+    let pin = system_irq(line.gsi, line.trigger, line.polarity)?;
+    hel::handle_irq(pin.handle())
 }
 
 /// Configures the ISA IRQs of devices whose drivers cannot resolve them themselves.
