@@ -1425,7 +1425,12 @@ async::detached observeControllers() {
 			auto entity = co_await mbus_ng::Instance::global().getEntity(event.id);
 			entityId = entity.id();
 			auto device = std::make_shared<protocols::hw::Device>((co_await entity.getRemoteLane()).unwrap());
-			auto res = co_await device->getResources();
+			auto resOrError = co_await device->getResources();
+			if(!resOrError) {
+				std::cout << "ps2-hid: Ignoring ACPI object without resources" << std::endl;
+				continue;
+			}
+			auto res = std::move(resOrError.value());
 
 			if(res->io_ports.size() == 2 && !primaryPort && !secondaryPort) {
 				primaryPort = res->io_ports.at(0);
