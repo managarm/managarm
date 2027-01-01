@@ -421,7 +421,8 @@ async::result<void> Controller::_performRequest(Request *request) {
 			// TODO: Do we have to be careful with endianess here?
 			auto chunk = reinterpret_cast<uint8_t *>(request->view.byte_data()) + k * 512;
 			// TODO: The following is a hack. Lock the page into memory instead!
-			*static_cast<volatile uint8_t *>(chunk); // Fault in the page.
+			// Fault in the page for writing: if INS itself faults, KVM loses data that it already read.
+			*static_cast<volatile uint8_t *>(chunk) = 0;
 			_ioSpace.load_iterative(regs::ioData, reinterpret_cast<uint16_t *>(chunk), 256);
 		}
 	}else{
