@@ -10,6 +10,7 @@
 #include <async/result.hpp>
 #include <async/recurring-event.hpp>
 #include <async/oneshot-event.hpp>
+#include <arch/dma_pool.hpp>
 #include <arch/io_space.hpp>
 #include <arch/register.hpp>
 #include <helix/dispatcher-pool.hpp>
@@ -112,6 +113,9 @@ private:
 
 	async::result<bool> _detectDevice();
 
+	arch::dma_realm _dmaRealm;
+	arch::contiguous_pool _pool{&_dmaRealm, {.addressBits = 64}};
+
 	std::queue<Request *> _requestQueue;
 	async::recurring_event _doorbell;
 
@@ -138,7 +142,7 @@ Controller::Controller(
     protocols::hw::Device hwDevice
 )
 // PIO transfers one command at a time; the sector count register holds up to 255 sectors.
-: BlockDevice{512, parentId, nullptr, {.maxSectorsPerRequest = 255, .queueCapacity = 1}},
+: BlockDevice{512, parentId, &_pool, {.maxSectorsPerRequest = 255, .queueCapacity = 1}},
   _hwDevice{std::move(hwDevice)},
   _ioSpace{mainOffset},
   _altSpace{altOffset},
