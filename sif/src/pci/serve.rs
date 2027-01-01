@@ -242,6 +242,10 @@ impl managarm::hw::server::PciDevice for ServedEntity {
         if index != 0 {
             return Err(HwError::IllegalArguments);
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(&irq) = device.isa_interrupt.get() {
+            return Ok(crate::isa::handle_isa_irq(irq)?);
+        }
         let pin = device.interrupt.get().ok_or(HwError::IllegalArguments)?;
         Ok(hel::handle_irq(pin.handle())?)
     }

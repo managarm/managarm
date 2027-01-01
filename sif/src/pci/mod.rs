@@ -886,6 +886,9 @@ pub struct PciDevice {
     pub subsystem_device: u16,
 
     pub interrupt: OnceLock<&'static IrqPin>,
+    // ISA IRQ that the device uses instead of its interrupt pin. Configured once it is accessed.
+    #[cfg(target_arch = "x86_64")]
+    pub isa_interrupt: OnceLock<u32>,
 
     // Physical address and size of the Intel IGD VBT, if any.
     pub igd_vbt: OnceLock<(u64, u64)>,
@@ -924,6 +927,8 @@ impl PciDevice {
             subsystem_vendor,
             subsystem_device,
             interrupt: OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            isa_interrupt: OnceLock::new(),
             igd_vbt: OnceLock::new(),
             msis_usable: AtomicBool::new(false),
             num_msis: AtomicU32::new(0),
