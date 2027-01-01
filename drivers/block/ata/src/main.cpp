@@ -4,6 +4,8 @@
 #include <iostream>
 #include <queue>
 #include <memory>
+#include <optional>
+#include <set>
 
 #include <async/result.hpp>
 #include <async/recurring-event.hpp>
@@ -55,7 +57,7 @@ class Controller : public blockfs::BlockDevice {
 public:
 	Controller(int64_t parentId, uint16_t mainOffset, uint16_t altOffset,
 			helix::UniqueDescriptor mainBar, helix::UniqueDescriptor altBar,
-			helix::UniqueDescriptor irq);
+			protocols::hw::Device hwDevice);
 
 public:
 	async::detached run();
@@ -113,6 +115,8 @@ private:
 	std::queue<Request *> _requestQueue;
 	async::recurring_event _doorbell;
 
+	protocols::hw::Device _hwDevice;
+	// Only set if there is a drive.
 	helix::UniqueDescriptor _irq;
 	arch::io_space _ioSpace;
 	arch::io_space _altSpace;
@@ -130,11 +134,11 @@ Controller::Controller(
     uint16_t altOffset,
     helix::UniqueDescriptor mainBar,
     helix::UniqueDescriptor altBar,
-    helix::UniqueDescriptor irq
+    protocols::hw::Device hwDevice
 )
 // PIO transfers one command at a time; the sector count register holds up to 255 sectors.
 : BlockDevice{512, parentId, nullptr, {.maxSectorsPerRequest = 255, .queueCapacity = 1}},
-  _irq{std::move(irq)},
+  _hwDevice{std::move(hwDevice)},
   _ioSpace{mainOffset},
   _altSpace{altOffset},
   _supportsLBA48{false} {
@@ -149,6 +153,7 @@ async::detached Controller::run() {
 
 	if (!(co_await _detectDevice())) {
 		std::cout << "block/ata: Could not detect drive" << std::endl;
+		_irq = helix::UniqueDescriptor{};
 		co_return;
 	}
 
@@ -312,6 +317,14 @@ async::result<bool> Controller::_detectDevice() {
 	if(!isRdy)
 		co_return false;
 
+	// The IRQ may be shared with other devices, hence only access it if we are going to handle it.
+	auto irq = co_await _hwDevice.accessIrq();
+	if(!irq) {
+		std::cout << "block/ata: Failed to access the IRQ" << std::endl;
+		co_return false;
+	}
+	_irq = std::move(*irq);
+
 	_ioSpace.store(regs::outCommand, kCommandIdentify);
 
 	auto ioRes = co_await _waitForBsyIrq();
@@ -444,30 +457,67 @@ std::vector<std::shared_ptr<Controller>> globalControllers;
 // Freestanding discovery functions.
 // ------------------------------------------------------------------------
 
-async::detached bindController(mbus_ng::Entity hwEntity) {
-	protocols::hw::Device device((co_await hwEntity.getRemoteLane()).unwrap());
+struct LegacyPorts {
+	uint16_t main;
+	uint16_t alt;
+};
+
+async::result<std::optional<LegacyPorts>> getPciPorts(protocols::hw::Device &device) {
 	auto info = co_await device.getPciInfo();
-	assert(info.barInfo[0].ioType == protocols::hw::IoType::kIoTypePort);
-	assert(info.barInfo[1].ioType == protocols::hw::IoType::kIoTypePort);
-	auto mainBar = co_await device.accessBar(0);
-	auto altBar = co_await device.accessBar(1);
-	auto irq = co_await device.accessIrq();
-	if(!irq) {
-		std::cout << "block/ata: Failed to access the IRQ" << std::endl;
+	if(info.barInfo[0].ioType != protocols::hw::IoType::kIoTypePort
+			|| info.barInfo[1].ioType != protocols::hw::IoType::kIoTypePort)
+		co_return std::nullopt;
+	// TODO: Support controllers in native mode, i.e., with a full control block in BAR 1.
+	if(info.barInfo[1].length != 1)
+		co_return std::nullopt;
+	co_return LegacyPorts{static_cast<uint16_t>(info.barInfo[0].address),
+			static_cast<uint16_t>(info.barInfo[1].address)};
+}
+
+async::result<std::optional<LegacyPorts>> getAcpiPorts(protocols::hw::Device &device) {
+	// The first resource has eight ports, the second one has the alternate status port.
+	constexpr size_t numMainPorts = 8;
+	auto resources = co_await device.getResources();
+	if(!resources || (*resources)->io_ports.size() <= numMainPorts)
+		co_return std::nullopt;
+	auto &ports = (*resources)->io_ports;
+	co_return LegacyPorts{ports[0], ports[numMainPorts]};
+}
+
+async::detached bindController(mbus_ng::Entity hwEntity, bool isPci) {
+	// Firmware may describe a PCI function in ACPI as well.
+	static std::set<uint16_t> boundPorts;
+
+	protocols::hw::Device device((co_await hwEntity.getRemoteLane()).unwrap());
+	auto ports = isPci ? co_await getPciPorts(device) : co_await getAcpiPorts(device);
+	if(!ports) {
+		std::cout << "block/ata: Controller has unsupported resources" << std::endl;
 		co_return;
 	}
+	if(!boundPorts.insert(ports->main).second)
+		co_return;
 
-	auto controller = std::make_shared<Controller>(hwEntity.id(),
-			info.barInfo[0].address, info.barInfo[1].address,
-			std::move(mainBar), std::move(altBar),
-			std::move(*irq));
+	// On some chipsets, disabling the interrupt pin also disables the legacy IRQs.
+	if(isPci)
+		co_await device.enableBusIrq();
+
+	auto mainBar = co_await device.accessBar(0);
+	auto altBar = co_await device.accessBar(1);
+
+	auto controller = std::make_shared<Controller>(hwEntity.id(), ports->main, ports->alt,
+			std::move(mainBar), std::move(altBar), std::move(device));
 	controller->run();
 	globalControllers.push_back(std::move(controller));
 }
 
 async::detached observeControllers() {
-	auto filter = mbus_ng::Conjunction{{
-		mbus_ng::EqualsFilter{"legacy", "ata"}
+	auto filter = mbus_ng::Disjunction{{
+		mbus_ng::EqualsFilter{"acpi.hid", "PNP0600"},
+		mbus_ng::EqualsFilter{"acpi.cid", "PNP0600"},
+		mbus_ng::Conjunction{{
+			mbus_ng::EqualsFilter{"pci-class", "01"},
+			mbus_ng::EqualsFilter{"pci-subclass", "01"},
+		}},
 	}};
 
 	auto enumerator = mbus_ng::Instance::global().enumerate(filter);
@@ -478,9 +528,11 @@ async::detached observeControllers() {
 			if (event.type != mbus_ng::EnumerationEvent::Type::created)
 				continue;
 
+			bool isPci = event.properties.contains("pci-class");
 			auto entity = co_await mbus_ng::Instance::global().getEntity(event.id);
-			std::cout << "block/ata: Detected controller" << std::endl;
-			bindController(std::move(entity));
+			std::cout << "block/ata: Detected " << (isPci ? "PCI" : "ACPI") << " controller"
+					<< std::endl;
+			bindController(std::move(entity), isPci);
 		}
 	}
 }
