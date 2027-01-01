@@ -122,6 +122,7 @@ private:
 	arch::io_space _altSpace;
 
 	bool _supportsLBA48;
+	uint64_t _numSectors = 0;
 	uint8_t _flushCommand = 0;
 	bool _writeCacheKnownDisabled = false;
 
@@ -282,8 +283,7 @@ async::result<std::expected<void, blockfs::Error>> Controller::flush() {
 }
 
 async::result<size_t> Controller::getSize() {
-	std::cout << "ata: Controller::getSize() is a stub!" << std::endl;
-	co_return 0;
+	co_return _numSectors * sectorSize;
 }
 
 async::result<bool> Controller::_detectDevice() {
@@ -351,6 +351,13 @@ async::result<bool> Controller::_detectDevice() {
 	auto word = [&](size_t index) -> uint16_t {
 		return ident_data[index * 2] | (uint16_t{ident_data[index * 2 + 1]} << 8);
 	};
+	if (_supportsLBA48) {
+		_numSectors = word(100) | (uint64_t{word(101)} << 16)
+				| (uint64_t{word(102)} << 32) | (uint64_t{word(103)} << 48);
+	} else {
+		_numSectors = word(60) | (uint64_t{word(61)} << 16);
+	}
+
 	if ((word(83) & 0xC000) == 0x4000) {
 		if (word(83) & (1 << 13))
 			_flushCommand = kCommandFlushExt;
