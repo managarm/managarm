@@ -24,6 +24,36 @@ const UHCI_USBINTR: usize = 0x04;
 #[cfg(target_arch = "x86_64")]
 const UHCI_USBCMD_HCRESET: u16 = 1 << 1;
 
+// IDE controllers in compatibility mode do not use their BARs 0 to 3 and their interrupt pin but the
+// fixed resources of legacy ATA controllers, see the PCI IDE Controller Specification.
+// We report these resources in place of the unused ones.
+#[cfg(target_arch = "x86_64")]
+fn set_legacy_ide_resources(dev: &'static PciDevice) {
+    use super::{BarType, PciBar};
+    use crate::EXPECT_LOCK;
+
+    const PRIMARY_NATIVE_MODE: u8 = 1 << 0;
+    if dev.entity.interface & PRIMARY_NATIVE_MODE != 0 {
+        return;
+    }
+
+    let port_bar = |address, length| PciBar {
+        type_: BarType::Io,
+        address,
+        length,
+        allocated: true,
+        host_type: BarType::Io,
+        host_address: address,
+        ..PciBar::default()
+    };
+    println!("sif:     The primary channel of the IDE controller is in compatibility mode");
+    // TODO: Support the secondary channel, i.e., the ports 0x170 and 0x376 and IRQ 15.
+    let mut bars = dev.entity.bars.lock().expect(EXPECT_LOCK);
+    bars[0] = port_bar(0x1F0, 8);
+    bars[1] = port_bar(0x3F6, 1);
+    let _ = dev.isa_interrupt.set(14);
+}
+
 // Takes the controller away from the BIOS before any driver binds to it, such that SMM USB legacy
 // emulation neither traps port 60/64 accesses nor keeps driving the controller.
 fn uhci_bios_takeover(dev: &'static PciDevice) {
@@ -315,6 +345,13 @@ const DEFAULT_QUIRK: Quirk = Quirk {
 
 // The same table as thor's.
 static QUIRKS: &[Quirk] = &[
+    #[cfg(target_arch = "x86_64")]
+    Quirk {
+        pci_class: Some(0x01),
+        pci_subclass: Some(0x01),
+        func: set_legacy_ide_resources,
+        ..DEFAULT_QUIRK
+    },
     Quirk {
         pci_class: Some(0x0C),
         pci_subclass: Some(0x03),

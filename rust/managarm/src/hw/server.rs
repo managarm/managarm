@@ -514,8 +514,8 @@ pub trait AcpiObject {
     fn resources(&self) -> impl Future<Output = Option<AcpiResources>>;
     /// Returns an IO-space handle covering the ports of the index-th port resource of _CRS.
     fn access_ports(&self, index: usize) -> impl Future<Output = super::Result<Handle>>;
-    /// Returns the IRQ object for the index-th interrupt of _CRS.
-    fn access_irq(&self, index: usize) -> impl Future<Output = super::Result<&Handle>>;
+    /// Returns a new IRQ object for the index-th interrupt of _CRS.
+    fn access_irq(&self, index: usize) -> impl Future<Output = super::Result<Handle>>;
 }
 
 async fn handle_one_acpi<D: AcpiObject>(
@@ -572,7 +572,7 @@ async fn handle_one_acpi<D: AcpiObject>(
                     send_response_with_push(
                         lane,
                         &error_response(Errors::Success),
-                        handle,
+                        &handle,
                         hel_sys::kHelRightWait | hel_sys::kHelRightSignal,
                     )
                     .await?

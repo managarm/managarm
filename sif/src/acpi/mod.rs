@@ -1,3 +1,4 @@
+pub mod ata;
 pub mod battery;
 pub mod dmar;
 pub mod ec;

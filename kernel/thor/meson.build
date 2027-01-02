@@ -118,7 +118,6 @@ inc += include_directories(
 	'system/acpi',
 	'system/dtb',
 	'system/framebuffer',
-	'system/legacy-pc',
 	'system/smbios',
 	'../common',
 	'../../protocols/posix/include',

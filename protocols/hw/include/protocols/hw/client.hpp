@@ -201,7 +201,8 @@ struct Device {
 
 	async::result<void> getBatteryState(BatteryState &state, bool block = false);
 
-	async::result<std::shared_ptr<AcpiResources>> getResources();
+	// Fails if the firmware does not describe the resources of the object.
+	async::result<std::expected<std::shared_ptr<AcpiResources>, Error>> getResources();
 
 	async::result<std::vector<uint8_t>> getSmbiosHeader();
 	async::result<std::vector<uint8_t>> getSmbiosTable();

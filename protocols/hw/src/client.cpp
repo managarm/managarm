@@ -710,7 +710,7 @@ async::result<void> Device::getBatteryState(BatteryState &state, bool block) {
 	co_return;
 }
 
-async::result<std::shared_ptr<AcpiResources>> Device::getResources() {
+async::result<std::expected<std::shared_ptr<AcpiResources>, Error>> Device::getResources() {
 	managarm::hw::AcpiGetResourcesRequest req;
 
 	auto [offer, send_req, recv_head] = co_await helix_ng::exchangeMsgs(
@@ -744,7 +744,8 @@ async::result<std::shared_ptr<AcpiResources>> Device::getResources() {
 	auto ok = resp.decode_tail(reader);
 	assert(ok);
 
-	assert(resp.error() == managarm::hw::Errors::SUCCESS);
+	if(resp.error() != managarm::hw::Errors::SUCCESS)
+		co_return std::unexpected{translateError(resp.error())};
 	auto res = std::make_shared<AcpiResources>();
 	res->io_ports = resp.io_ports();
 	res->irqs = resp.irqs();
