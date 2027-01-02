@@ -110,6 +110,12 @@ struct VmContext {
 			size_t size, uint32_t nativeFlags);
 
 private:
+	// Copy-on-write memory object. Areas that were split share it.
+	struct CopyMemory {
+		helix::UniqueDescriptor descriptor;
+		size_t size = 0;
+	};
+
 	struct Area {
 		bool copyOnWrite;
 		// Set for areas of mapServerArea().
@@ -118,7 +124,7 @@ private:
 		size_t areaSize;
 		uint32_t nativeFlags;
 		helix::UniqueDescriptor fileView;
-		helix::UniqueDescriptor copyView;
+		std::shared_ptr<CopyMemory> copyView;
 		smarter::shared_ptr<File, FileHandle> file;
 		intptr_t offset;
 		intptr_t effectiveOffset = 0;
@@ -128,6 +134,29 @@ private:
 		std::map<uintptr_t, Area>::iterator,
 		std::map<uintptr_t, Area>::iterator
 	> splitAreaOn_(uintptr_t addr, size_t size);
+
+	// Removes the areas in a range from the area tree.
+	// The caller holds _mutex and drops the files of removed areas after releasing it.
+	std::vector<Area> removeAreas_(uintptr_t address, size_t size,
+			std::vector<smarter::shared_ptr<File, FileHandle>> &dropped);
+
+	// Discards the private pages of areas that were unmapped and removed from the area tree.
+	// This frees memory and ensures that offsets of copy-on-write memory have no modified
+	// private pages unless an area covers them. Page faults that race with unmapping can still
+	// recreate pages, but only with the contents of the underlying memory.
+	async::result<void> discardCopies_(std::vector<Area> removed);
+
+	// Unmaps a page-aligned range and removes its areas.
+	// The caller holds _mutex and drops the files of removed areas after releasing it.
+	async::result<void> unmapRange_(uintptr_t address, size_t size,
+			std::vector<smarter::shared_ptr<File, FileHandle>> &dropped);
+
+	// Grows the range of oldSize bytes at the given displacement into the area.
+	// Returns the new address of the range.
+	// The caller holds _mutex and drops the files of removed areas after releasing it.
+	async::result<std::expected<void *, Error>> growArea_(std::map<uintptr_t, Area>::iterator it,
+			size_t displacement, size_t oldSize, size_t newSize,
+			std::vector<smarter::shared_ptr<File, FileHandle>> &dropped);
 
 	// Maps the memory of an area and enters the area into the area tree.
 	// The caller holds _mutex and drops the files of replaced areas after releasing it.
