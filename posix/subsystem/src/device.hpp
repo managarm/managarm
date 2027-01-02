@@ -12,8 +12,8 @@
 struct DeviceOperations;
 
 struct UnixDevice {
-	UnixDevice(VfsType type)
-	: _type{type}, _id{0, 0} { }
+	UnixDevice(VfsType type, mode_t defaultMode)
+	: _type{type}, _id{0, 0}, _defaultMode{defaultMode} { }
 
 protected:
 	~UnixDevice() = default;
@@ -33,6 +33,10 @@ public:
 
 	virtual std::string nodePath() = 0;
 
+	mode_t defaultMode() const {
+		return _defaultMode;
+	}
+
 	virtual async::result<frg::expected<Error, smarter::shared_ptr<File, FileHandle>>>
 	open(Process *, std::shared_ptr<MountView> mount, smarter::shared_ptr<FsLink, LinkRc> link,
 			SemanticFlags semantic_flags) = 0;
@@ -47,6 +51,7 @@ public:
 private:
 	VfsType _type;
 	DeviceId _id;
+	mode_t _defaultMode;
 };
 
 // --------------------------------------------------------

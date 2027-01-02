@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <string>
@@ -12,17 +13,17 @@
 
 namespace {
 
-// Per-test scratch directory: the ext2 root on Managarm (to exercise libblockfs,
-// which /tmp as tmpfs would bypass), /tmp on hosts where the root is not writable.
+// Root runs on Managarm use the root filesystem to exercise libblockfs.
 std::string make_scratch() {
+	std::string path = "/tmp/posix-tests-tscreate-XXXXXX";
 #if defined(__managarm__)
-	std::string tmpl = "/posix-tests-tscreate-XXXXXX";
-#else
-	std::string tmpl = "/tmp/posix-tests-tscreate-XXXXXX";
+	if(geteuid() == 0)
+		path = "/posix-tests-tscreate-XXXXXX";
 #endif
-	std::string path(tmpl);
-	if(!mkdtemp(path.data()))
-		assert(!"mkdtemp() failed");
+	if(!mkdtemp(path.data())) {
+		perror(path.c_str());
+		std::abort();
+	}
 	return path;
 }
 

@@ -292,6 +292,8 @@ async::result<frg::expected<protocols::fs::Error, DirEntry>>
 Inode::insertEntry(std::string name, int64_t ino, blockfs::FileType type) {
 	assert(!name.empty() && name != "." && name != "..");
 	assert(ino);
+	if(deadDirectory)
+		co_return protocols::fs::Error::fileNotFound;
 
 	protocols::ostrace::Timer timer;
 	size_t dirSize = 0;
@@ -734,6 +736,8 @@ Inode::link(std::string name, int64_t ino, blockfs::FileType type) {
 
 async::result<std::expected<DirEntry, protocols::fs::Error>> Inode::mkdir(std::string name, uid_t uid, gid_t gid, mode_t mode) {
 	assert(!name.empty() && name != "." && name != "..");
+	if(deadDirectory)
+		co_return std::unexpected{protocols::fs::Error::fileNotFound};
 
 	co_await readyEvent.wait();
 
@@ -829,6 +833,8 @@ bool Inode::isFastSymlink() {
 }
 
 async::result<std::expected<DirEntry, protocols::fs::Error>> Inode::symlink(std::string name, std::string target, uid_t uid, gid_t gid) {
+	if(deadDirectory)
+		co_return std::unexpected{protocols::fs::Error::fileNotFound};
 	assert(!name.empty() && name != "." && name != "..");
 
 	co_await readyEvent.wait();
@@ -928,12 +934,19 @@ async::result<protocols::fs::Error> Inode::chmod(int mode) {
 async::result<protocols::fs::Error> Inode::chown(std::optional<uid_t> uid, std::optional<gid_t> gid) {
 	co_await readyEvent.wait();
 
-	if (uid)
-		diskInode()->setOwnerUid(*uid);
-	if (gid)
-		diskInode()->setOwnerGid(*gid);
+	auto inode = diskInode();
+	if ((inode->mode & EXT2_S_IFMT) == EXT2_S_IFREG && (uid || gid)) {
+		inode->mode &= ~S_ISUID;
+		if (inode->mode & S_IXGRP)
+			inode->mode &= ~S_ISGID;
+	}
 
-	updateInodeChecksum(fs, diskInode(), number);
+	if (uid)
+		inode->setOwnerUid(*uid);
+	if (gid)
+		inode->setOwnerGid(*gid);
+
+	updateInodeChecksum(fs, inode, number);
 
 	diskInodeWindow.markDirty();
 

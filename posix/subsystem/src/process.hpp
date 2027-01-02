@@ -1213,9 +1213,19 @@ struct ThreadGroup : std::enable_shared_from_this<ThreadGroup> {
 		return {_euid, _egid};
 	}
 
-	protocols::fs::CreationCredentials creationCredentials() {
+	FileAccessCredentials effectiveFileCredentials() {
 		std::lock_guard lock{credentialsMutex_};
 		return {_euid, _egid, supplementaryGids_};
+	}
+
+	FileAccessCredentials realFileCredentials() {
+		std::lock_guard lock{credentialsMutex_};
+		return {_uid, _gid, supplementaryGids_};
+	}
+
+	protocols::fs::CreationCredentials creationCredentials() {
+		auto credentials = effectiveFileCredentials();
+		return {credentials.uid, credentials.gid, std::move(credentials.supplementaryGroups)};
 	}
 
 	std::pair<uid_t, bool> effectiveUidAndSetgidPermission(gid_t gid) {

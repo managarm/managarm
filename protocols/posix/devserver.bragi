@@ -39,6 +39,7 @@ group {
 		NodeType node_type;
 		int32 major;
 		int32 minor;
+		uint32 default_mode;
 	tail:
 		string path;
 	}

@@ -7,25 +7,31 @@
 #include <filesystem>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <frg/scope_exit.hpp>
+
+#if defined(__managarm__)
+#include <linux/magic.h>
+#include <sys/statfs.h>
+#endif
 
 #include "testsuite.hpp"
 
 namespace {
 
-// Per-test scratch directory: the ext2 root on Managarm (to exercise libblockfs,
-// which /tmp as tmpfs would bypass), /tmp on hosts where the root is not writable.
+// Root runs on Managarm use the root filesystem to exercise libblockfs.
 std::string make_scratch() {
+	std::string path = "/tmp/posix-tests-rename-XXXXXX";
 #if defined(__managarm__)
-	std::string tmpl = "/posix-tests-rename-XXXXXX";
-#else
-	std::string tmpl = "/tmp/posix-tests-rename-XXXXXX";
+	if(geteuid() == 0)
+		path = "/posix-tests-rename-XXXXXX";
 #endif
-	std::string path(tmpl);
-	if(!mkdtemp(path.data()))
-		assert(!"mkdtemp() failed");
+	if(!mkdtemp(path.data())) {
+		perror(path.c_str());
+		std::abort();
+	}
 	return path;
 }
 
@@ -404,6 +410,43 @@ DEFINE_TEST(rename_hardlink_same_inode, ([] {
 	assert(sa.st_nlink == 2);
 }))
 
+DEFINE_TEST(rename_same_inode_without_mutation_permissions, ([] {
+	auto dir = make_scratch();
+	auto a = dir + "/a";
+	auto b = dir + "/b";
+	frg::scope_exit cleanup{[&] {
+		chmod(dir.c_str(), 0700);
+		unlink(a.c_str());
+		unlink(b.c_str());
+		rmdir(dir.c_str());
+	}};
+
+	create_file(a);
+	int linked = link(a.c_str(), b.c_str());
+	assert(linked == 0);
+
+	for(mode_t mode : {0555, 01777}) {
+		int changed = chmod(dir.c_str(), mode);
+		assert(changed == 0);
+		pid_t child = fork();
+		assert(child >= 0);
+		if(!child) {
+			// With root-owned fixtures, the second iteration also exercises sticky denial.
+			if(geteuid() == 0 && setuid(65534) != 0)
+				_exit(1);
+			if(rename(a.c_str(), a.c_str()) != 0 || rename(a.c_str(), b.c_str()) != 0)
+				_exit(2);
+			_exit(0);
+		}
+		int status;
+		pid_t waited = waitpid(child, &status, 0);
+		assert(waited == child);
+		assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		assert(path_exists(a));
+		assert(path_exists(b));
+	}
+}))
+
 // Renaming a directory into itself or one of its own descendants must fail
 // with EINVAL rather than detaching the subtree.
 DEFINE_TEST(rename_dir_into_descendant, ([] {
@@ -467,7 +510,62 @@ nlink_t links_of(const std::string &path) {
 	return st.st_nlink;
 }
 
+void check_directory_move_permissions(const std::string &dir, unsigned flags) {
+	auto from = dir + "/from";
+	auto to = dir + "/to";
+	auto source = from + "/source";
+	auto target = to + "/target";
+	auto sibling = from + "/sibling";
+	assert(chmod(dir.c_str(), 0755) == 0);
+	for(const auto &parent : {from, to}) {
+		assert(mkdir(parent.c_str(), 0777) == 0);
+		assert(chmod(parent.c_str(), 0777) == 0);
+	}
+	assert(mkdir(source.c_str(), 0555) == 0);
+	assert(chmod(source.c_str(), 0555) == 0);
+	assert(mkdir(target.c_str(), 0777) == 0);
+	assert(chmod(target.c_str(), 0777) == 0);
+	assert(mkdir(sibling.c_str(), 0755) == 0);
+	auto sourceInode = inode_of(source);
+	auto targetInode = inode_of(target);
+
+	auto child = fork();
+	assert(child >= 0);
+	if(!child) {
+		if(geteuid() == 0)
+			assert(setuid(65534) == 0);
+		assert(renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), flags) == -1 && errno == EACCES);
+		if(flags == RENAME_EXCHANGE)
+			assert(exchange_paths(target, source) == -1 && errno == EACCES);
+		assert(inode_of(source) == sourceInode);
+		assert(inode_of(target) == targetInode);
+
+		assert(renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, sibling.c_str(), flags) == 0);
+		assert(inode_of(sibling) == sourceInode);
+		if(!flags) {
+			assert(rename(target.c_str(), sibling.c_str()) == 0);
+			assert(inode_of(sibling) == targetInode);
+		}
+		_exit(0);
+	}
+
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 } // namespace
+
+DEFINE_TEST(rename_cross_directory_permissions, ([] {
+	auto dir = make_scratch();
+	frg::scope_exit cleanup{[&] { std::filesystem::remove_all(dir); }};
+	check_directory_move_permissions(dir, 0);
+}))
+
+DEFINE_TEST(rename_exchange_cross_directory_permissions, ([] {
+	ExchangeScratch scratch;
+	check_directory_move_permissions(scratch.dir, RENAME_EXCHANGE);
+}))
 
 DEFINE_TEST(rename_exchange_files, ([] {
 	ExchangeScratch scratch;
@@ -661,9 +759,10 @@ DEFINE_TEST(rename_exchange_noreplace, ([] {
 }))
 
 #if defined(__managarm__)
-// The scratch directory is on ext2, which does not support exchanging files.
+// The Managarm ext2 backend does not support exchanging files.
 DEFINE_TEST(rename_exchange_unsupported_fs, ([] {
-	auto dir = make_scratch();
+	std::string dir = "/var/tmp/posix-tests-rename-XXXXXX";
+	assert_errno("mkdtemp", mkdtemp(dir.data()));
 	auto a = dir + "/a";
 	auto b = dir + "/b";
 	frg::scope_exit cleanup{[&] {
@@ -671,6 +770,7 @@ DEFINE_TEST(rename_exchange_unsupported_fs, ([] {
 		unlink(b.c_str());
 		rmdir(dir.c_str());
 	}};
+
 	create_file(a);
 	create_file(b);
 	auto inode_a = inode_of(a);

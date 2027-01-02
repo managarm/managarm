@@ -11,6 +11,7 @@
 #include <async/mutex.hpp>
 #include <async/oneshot-event.hpp>
 #include <async/result.hpp>
+#include <frg/mutex.hpp>
 #include <hel.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -51,6 +52,12 @@ inline constexpr ResolveFlags resolveCreatesNonDirectory = (1 << 6);
 // Must not be combined with resolvePrefix.
 // Empty paths fail with ENOENT. Paths that do not end in a name (i.e., "/" or a trailing "." or "..") fail with EBUSY.
 inline constexpr ResolveFlags resolveNamedLink = (1 << 7);
+
+// Leave the parent and final name available if the last lookup finds no entry.
+inline constexpr ResolveFlags resolveAllowMissing = (1 << 8);
+
+// Capture the original parent and name of the final entry for locked revalidation.
+inline constexpr ResolveFlags resolveTrackLeaf = (1 << 9);
 
 using ViewPathPair = std::pair<std::shared_ptr<MountView>, smarter::shared_ptr<FsLink, LinkRc>>;
 
@@ -195,7 +202,8 @@ private:
 };
 
 struct PathResolver {
-	void setup(ViewPath root, ViewPath workdir, std::string string, Process *process);
+	void setup(ViewPath root, ViewPath workdir, std::string string, Process *process,
+			std::optional<FileAccessCredentials> credentials = std::nullopt);
 
 	async::result<frg::expected<protocols::fs::Error, void>> resolve(ResolveFlags flags = 0);
 
@@ -216,15 +224,35 @@ struct PathResolver {
 		return _currentPath.second;
 	}
 
+	const FileAccessCredentials &accessCredentials() const {
+		return _credentials.value();
+	}
+
+	std::pair<smarter::shared_ptr<FsLink, LinkRc>, std::string> leafLocation() const;
+
 private:
+	async::result<Error> checkSearch();
+
 	ViewPath _rootPath;
 	Process *_process;
+	std::optional<FileAccessCredentials> _credentials;
 
 	std::deque<std::string> _components;
+	int _followedSymlinks;
 	bool _relative;
 	bool _trailingSlash;
 	ViewPath _currentPath;
+	smarter::shared_ptr<FsLink, LinkRc> _leafParent;
+	std::string _leafName;
 };
+
+async::result<std::vector<frg::unique_lock<async::mutex>>> lockInodes(FsNode &first,
+		FsNode *second = nullptr, FsNode *third = nullptr, FsNode *fourth = nullptr);
+
+async::result<Error> checkNodeAccess(const FileAccessCredentials &credentials,
+		FsNode &node, int requested);
+async::result<Error> checkDirectoryMutation(const FileAccessCredentials &credentials,
+		FsNode &directory, FsNode *victim = nullptr);
 
 async::result<void> populateRootView();
 

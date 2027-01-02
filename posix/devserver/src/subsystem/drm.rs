@@ -35,6 +35,7 @@ async fn install_node(
             node_type: NodeType::Char,
             major: DRM_MAJOR,
             minor,
+            default_mode: 0o600,
         },
         lane,
     ))

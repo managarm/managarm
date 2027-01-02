@@ -25,6 +25,7 @@ src = [
 	'src/path-resolution.cpp',
 	'src/path-errors.cpp',
 	'src/record-locks.cpp',
+	'src/filesystem-permissions.cpp',
 	'src/rename.cpp',
 	'src/trailing-slash-create.cpp',
 	'src/pthread-fork-wait.cpp',

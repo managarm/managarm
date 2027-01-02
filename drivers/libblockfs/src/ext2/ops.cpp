@@ -231,6 +231,7 @@ rmdir(std::shared_ptr<void> object, std::string name) {
 	auto result = co_await self->removeEntry(std::move(name));
 	if (!result)
 		co_return std::unexpected{result.error()};
+	target->deadDirectory = true;
 	co_return protocols::fs::RmdirResult{target->number, self->dirSerial};
 }
 
@@ -425,6 +426,8 @@ getLinkOrCreate(std::shared_ptr<void> object, std::string name, mode_t mode, mod
 	frg::unique_lock inodeLock{frg::adopt_lock, self->inodeMutex};
 	timeLock = timer.split();
 
+	if(self->deadDirectory)
+		co_return std::unexpected{protocols::fs::Error::fileNotFound};
 	auto findResult = co_await self->findEntry(name);
 	timeFind = timer.split();
 
@@ -510,6 +513,7 @@ constinit protocols::fs::FileOperations fileOperations {
 
 constinit protocols::fs::NodeOperations nodeOperations{
 	.getStats = &getStats,
+	.provideLookupPermissions = true,
 	.getLink = &getLink,
 	.link = &link,
 	.unlink = &unlink,

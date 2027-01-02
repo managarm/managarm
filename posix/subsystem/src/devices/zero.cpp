@@ -67,7 +67,7 @@ public:
 
 struct ZeroDevice final : UnixDevice {
 	ZeroDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0666) {
 		assignId({1, 5});
 	}
 

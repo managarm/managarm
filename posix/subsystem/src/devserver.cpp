@@ -26,8 +26,8 @@ helix::UniqueLane eventsLane;
 
 // A UnixDevice that is provided by an external server.
 struct ExternDevice final : UnixDevice, std::enable_shared_from_this<ExternDevice> {
-	ExternDevice(VfsType type, std::string nodePath, helix::UniqueLane lane)
-	: UnixDevice{type}, nodePath_{std::move(nodePath)}, lane_{std::move(lane)} { }
+	ExternDevice(VfsType type, mode_t defaultMode, std::string nodePath, helix::UniqueLane lane)
+	: UnixDevice{type, defaultMode}, nodePath_{std::move(nodePath)}, lane_{std::move(lane)} { }
 
 	std::string nodePath() override {
 		return nodePath_;
@@ -64,7 +64,7 @@ private:
 void handleInstallNode(managarm::devserver::InstallNodeRequest &req, helix::UniqueLane lane) {
 	auto type = req.node_type() == managarm::devserver::NodeType::BLOCK_DEVICE
 			? VfsType::blockDevice : VfsType::charDevice;
-	auto device = std::make_shared<ExternDevice>(type, req.path(), std::move(lane));
+	auto device = std::make_shared<ExternDevice>(type, req.default_mode(), req.path(), std::move(lane));
 	device->assignId({static_cast<int>(req.major()), static_cast<int>(req.minor())});
 	if(type == VfsType::blockDevice) {
 		blockRegistry.install(device);
@@ -107,6 +107,8 @@ struct HandleDeviceEvent {
 			co_return std::unexpected(tailResult.error());
 		auto [pullLane] = std::move(*tailResult);
 
+		if(req.default_mode() & ~07777u)
+			co_return co_await sendResponse(conversation, managarm::devserver::Errors::ILLEGAL_REQUEST);
 		handleInstallNode(req, pullLane.descriptor());
 		FRG_CO_TRY(co_await sendResponse(conversation, managarm::devserver::Errors::SUCCESS));
 		co_return {};

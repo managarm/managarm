@@ -67,6 +67,7 @@ async fn install_entity(
             node_type,
             major,
             minor,
+            default_mode: 0o600,
         },
         lane,
     ))

@@ -5,7 +5,7 @@ namespace {
 
 struct TtyDevice final : UnixDevice {
 	TtyDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0666) {
 		assignId({5, 0});
 	}
 

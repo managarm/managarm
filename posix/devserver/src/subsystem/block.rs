@@ -105,6 +105,7 @@ async fn install_device(
                 node_type: NodeType::Block,
                 major: BLOCK_MAJOR,
                 minor,
+                default_mode: 0o600,
             },
             lane,
         ))

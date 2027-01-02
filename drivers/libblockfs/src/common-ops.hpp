@@ -467,14 +467,14 @@ doTraverseLinks(std::shared_ptr<void> object, std::deque<std::string> components
 				auto found = co_await parent->findEntry(component);
 				timeFind += findTimer.elapsed();
 				if (!found)
-					co_return std::unexpected{protocols::fs::TraverseLinksError{found.error()}};
+					co_return std::unexpected{protocols::fs::TraverseLinksError{found.error(), 0, nodes}};
 				entry = found.value();
 				serial = parent->dirSerial;
 			}
 
 			if (!entry) {
 				co_return std::unexpected{protocols::fs::TraverseLinksError{
-						protocols::fs::Error::fileNotFound, serial}};
+						protocols::fs::Error::fileNotFound, serial, nodes}};
 			}
 			assert(entry->inode);
 
@@ -496,9 +496,11 @@ doTraverseLinks(std::shared_ptr<void> object, std::deque<std::string> components
 				if (entry->fileType == kTypeSymlink)
 					break;
 
-				if (entry->fileType != kTypeDirectory)
+				if (entry->fileType != kTypeDirectory) {
+					nodes.pop_back();
 					co_return std::unexpected{protocols::fs::TraverseLinksError{
-							protocols::fs::Error::notDirectory}};
+							protocols::fs::Error::notDirectory, 0, nodes}};
+				}
 
 				// Push the directory that we just entered.
 				dirStack.push_back({std::static_pointer_cast<Inode>(ino), entry->inode});

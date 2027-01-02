@@ -20,6 +20,7 @@ pub async fn run(model: Arc<Model>) -> Result<()> {
             node_type: NodeType::Char,
             major: TTY_MAJOR,
             minor: TTY0_MINOR,
+            default_mode: 0o600,
         }))
         .attrs(vec![attr("active", "tty1\n")]);
     model.create_and_announce(spec).await?.persist();

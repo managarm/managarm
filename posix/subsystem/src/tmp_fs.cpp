@@ -128,6 +128,11 @@ public:
 
 	async::result<std::expected<void, Error>> chown(std::optional<uid_t> uid, std::optional<gid_t> gid) override {
 		std::lock_guard lock{_metaMutex};
+		if(getType() == VfsType::regular && (uid || gid)) {
+			_mode &= ~S_ISUID;
+			if(_mode & S_IXGRP)
+				_mode &= ~S_ISGID;
+		}
 		if(uid)
 			_uid = *uid;
 		if(gid)
@@ -420,7 +425,7 @@ public:
 
 	std::expected<smarter::shared_ptr<Link, LinkRc>, Error>
 	createDevice(FsLink *parent, std::string name, VfsType type, DeviceId id,
-			mode_t mode = 0, uid_t uid = 0, gid_t gid = 0);
+			mode_t mode, uid_t uid, gid_t gid);
 
 private:
 	using EntrySet = std::set<smarter::shared_ptr<Link, LinkRc>, LinkCompare>;
@@ -511,6 +516,7 @@ public:
 	pwrite(Process *, int64_t offset, const void *buffer, size_t length) override;
 
 	async::result<frg::expected<protocols::fs::Error>> truncate(size_t size) override;
+	async::result<frg::expected<protocols::fs::Error>> truncateOnOpen() override;
 
 	async::result<frg::expected<protocols::fs::Error>> allocate(int64_t offset, size_t size) override;
 
@@ -523,6 +529,8 @@ public:
 	}
 
 private:
+	async::result<frg::expected<protocols::fs::Error>> resize(size_t size);
+
 	helix::UniqueLane _passthrough;
 	async::cancellation_event _cancelServe;
 	SemanticFlags flags_;
@@ -968,11 +976,17 @@ MemoryFile::pwrite(Process *, int64_t offset, const void *buffer, size_t length)
 
 async::result<frg::expected<protocols::fs::Error>>
 MemoryFile::truncate(size_t size) {
-	auto node = static_cast<MemoryNode *>(associatedLink()->getTarget().get());
-
 	if(!(flags_ & semanticWrite))
 		co_return protocols::fs::Error::illegalArguments;
+	co_return co_await resize(size);
+}
 
+async::result<frg::expected<protocols::fs::Error>> MemoryFile::truncateOnOpen() {
+	return resize(0);
+}
+
+async::result<frg::expected<protocols::fs::Error>> MemoryFile::resize(size_t size) {
+	auto node = static_cast<MemoryNode *>(associatedLink()->getTarget().get());
 	co_await node->_dataMutex.async_lock();
 	frg::unique_lock data_lock{frg::adopt_lock, node->_dataMutex};
 
@@ -1454,14 +1468,14 @@ async::result<frg::expected<Error, smarter::shared_ptr<FsLink, LinkRc>>> Directo
 } // anonymous namespace
 
 std::expected<void, Error>
-createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id) {
+createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id, mode_t mode) {
 	auto dirLink = root->sharedFromThis();
 	size_t k = 0;
 	while(true) {
 		auto dir = static_cast<DirectoryNode *>(dirLink->getTarget().get());
 		size_t s = path.find('/', k);
 		if(s == std::string_view::npos) {
-			auto result = dir->createDevice(dirLink.get(), std::string{path.substr(k)}, type, id);
+			auto result = dir->createDevice(dirLink.get(), std::string{path.substr(k)}, type, id, mode, 0, 0);
 			if(!result)
 				return std::unexpected{result.error()};
 			return {};

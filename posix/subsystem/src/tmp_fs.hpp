@@ -16,6 +16,6 @@ smarter::shared_ptr<FsLink, LinkRc> createDevTmpFsRoot();
 // path is relative to root, which must be a directory of a tmpfs (e.g., the devtmpfs root).
 // Fails if path or one of its parents exists but has the wrong type.
 std::expected<void, Error>
-createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id);
+createDevtmpfsNode(FsLink *root, std::string_view path, VfsType type, DeviceId id, mode_t mode);
 
 } // namespace tmp_fs

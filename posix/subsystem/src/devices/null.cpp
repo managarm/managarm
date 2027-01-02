@@ -104,7 +104,7 @@ public:
 
 struct NullDevice final : UnixDevice {
 	NullDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0666) {
 		assignId({1, 3});
 	}
 

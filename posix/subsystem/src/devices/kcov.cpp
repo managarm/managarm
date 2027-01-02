@@ -210,7 +210,7 @@ public:
 
 struct KcovDevice final : UnixDevice {
 	KcovDevice()
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0600) {
 		assignId({1, 254}); // This minor is not used by Linux.
 	}
 

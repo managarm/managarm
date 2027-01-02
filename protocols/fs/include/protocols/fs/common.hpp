@@ -70,6 +70,7 @@ enum class [[nodiscard]] Error {
 	noMemory = 39,
 	readOnlyFilesystem = 40,
 	canceled = 41,
+	symlinkLoop = 42,
 };
 
 struct ToFsError {
@@ -121,6 +122,7 @@ inline managarm::fs::Errors operator|(Error e, ToFsError) {
 		case Error::noMemory: return managarm::fs::Errors::NO_MEMORY;
 		case Error::readOnlyFilesystem: return managarm::fs::Errors::READONLY_FILESYSTEM;
 		case Error::canceled: return managarm::fs::Errors::CANCELED;
+		case Error::symlinkLoop: return managarm::fs::Errors::SYMBOLIC_LINK_LOOP;
 	}
 }
 
@@ -173,6 +175,7 @@ inline Error operator|(managarm::fs::Errors e, ToFsProtoError) {
 		case managarm::fs::Errors::NO_MEMORY: return Error::noMemory;
 		case managarm::fs::Errors::READONLY_FILESYSTEM: return Error::readOnlyFilesystem;
 		case managarm::fs::Errors::CANCELED: return Error::canceled;
+		case managarm::fs::Errors::SYMBOLIC_LINK_LOOP: return Error::symlinkLoop;
 	}
 }
 

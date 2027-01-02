@@ -389,6 +389,10 @@ async::result<frg::expected<protocols::fs::Error>> File::truncate(size_t) {
 	co_return protocols::fs::Error::illegalOperationTarget;
 }
 
+async::result<frg::expected<protocols::fs::Error>> File::truncateOnOpen() {
+	return truncate(0);
+}
+
 async::result<frg::expected<protocols::fs::Error>> File::allocate(int64_t, size_t) {
 	std::cout << "posix \e[1;34m" << structName()
 			<< "\e[0m: Object does not implement allocate()" << std::endl;

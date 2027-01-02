@@ -340,8 +340,9 @@ public:
 };
 
 struct TTYNDevice final : UnixDevice {
+	// Logind hands the VT to the session user by changing its owner.
 	TTYNDevice(int n_)
-	: UnixDevice(VfsType::charDevice) {
+	: UnixDevice(VfsType::charDevice, 0600) {
 		n = n_;
 		assignId({4, n_});
 	}

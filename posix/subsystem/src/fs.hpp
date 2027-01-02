@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <async/mutex.hpp>
 #include <async/result.hpp>
 #include <core/id-allocator.hpp>
 #include <hel.h>
@@ -39,6 +40,25 @@ struct FileStats {
 	uint64_t mtimeSecs, mtimeNanos;
 	uint64_t ctimeSecs, ctimeNanos;
 };
+
+struct InodePermissions {
+	uint32_t mode;
+	uid_t uid;
+	gid_t gid;
+};
+
+struct FileAccessCredentials {
+	uid_t uid;
+	gid_t gid;
+	std::vector<gid_t> supplementaryGroups;
+};
+
+// Requires every requested bit (R_OK, W_OK, X_OK) in the first matching class:
+// owner by UID, group by primary or supplementary GID, then other.
+// UID 0 bypasses mode bits, except that X_OK on a non-directory requires at least
+// one execute bit. X_OK on a directory means search. An empty mask always succeeds.
+Error checkAccess(const FileAccessCredentials &credentials, const InodePermissions &permissions,
+		VfsType type, int requested);
 
 struct CreationOwnership {
 	uid_t uid;
@@ -215,6 +235,10 @@ public:
 
 	// TODO: This should be async.
 	virtual async::result<frg::expected<Error, FileStats>> getStats();
+	virtual async::result<frg::expected<Error, InodePermissions>> getPermissions();
+
+	// Serializes permission checks with metadata and directory-entry changes on this inode.
+	async::mutex inodeMutex;
 
 	virtual void addObserver(std::shared_ptr<FsObserver> observer);
 
@@ -265,17 +289,17 @@ public:
 
 	// Changes permissions on a node
 	virtual async::result<Error> chmod(int mode);
-	virtual async::result<Error> chmodForCaller(Process &, int mode) { return chmod(mode); }
+	virtual async::result<Error> chmodForCaller(Process &process, int mode);
 
 	// Changes ownership of a node
 	virtual async::result<std::expected<void, Error>> chown(std::optional<uid_t> uid, std::optional<gid_t> gid);
 	virtual async::result<std::expected<void, Error>>
-	chownForCaller(Process &, std::optional<uid_t> uid, std::optional<gid_t> gid) {
-		return chown(uid, gid);
-	}
+	chownForCaller(Process &process, std::optional<uid_t> uid, std::optional<gid_t> gid);
 
 	// Changes timestamps on a node
 	virtual async::result<Error> utimensat(std::optional<timespec> atime, std::optional<timespec> mtime, timespec ctime);
+	async::result<Error> utimensatForCaller(Process &process, std::optional<timespec> atime,
+			std::optional<timespec> mtime, timespec ctime, bool setBothToNow);
 
 	// Starts swapping to a regular file
 	virtual async::result<std::expected<void, Error>> swapon();
@@ -285,7 +309,9 @@ public:
 
 	// Recursive path traversal
 	virtual bool hasTraverseLinks();
-	virtual async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>> traverseLinks(FsLink *parent, std::deque<std::string> path);
+	virtual bool hasPermissionAwareTraversal();
+	virtual async::result<frg::expected<Error, std::pair<smarter::shared_ptr<FsLink, LinkRc>, size_t>>>
+	traverseLinks(FsLink *parent, std::deque<std::string> path, const FileAccessCredentials *credentials);
 
 	void notifyObservers(uint32_t inotifyEvents, const std::string &name, uint32_t cookie, bool isDir = false);
 

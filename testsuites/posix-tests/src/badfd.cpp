@@ -52,4 +52,8 @@ DEFINE_TEST(utimens_badfd, ([] {
 	ret = utimensat(BOGUS_FD, "", nullptr, AT_EMPTY_PATH);
 	assert(ret == -1);
 	assert(errno == EBADF);
+
+	const timespec omit[] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+	ret = utimensat(BOGUS_FD, "", omit, AT_EMPTY_PATH);
+	assert(ret == 0);
 }))

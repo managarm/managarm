@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <linux/limits.h>
 #include <algorithm>
 #include <iostream>
@@ -26,18 +27,48 @@ void collectSuperblocks(const std::shared_ptr<MountView> &mount,
 		collectSuperblocks(child, superblocks);
 }
 
+async::result<Error> revalidateLink(FsLink &parent, const std::string &name, const FsLink *expected) {
+	auto result = co_await parent.getTarget()->getLink(&parent, name);
+	if(!result && result.error() != Error::noSuchFile)
+		co_return result.error();
+	auto actual = result ? result.value().get() : nullptr;
+	co_return actual == expected ? Error::success : Error::noSuchFile;
+}
+
+async::result<Error> checkRenamePermissions(const FileAccessCredentials &credentials,
+		FsNode &sourceParent, FsNode &source, FsNode &targetParent, FsNode *target, bool exchange) {
+	auto permission = co_await checkDirectoryMutation(credentials, sourceParent, &source);
+	if(permission != Error::success)
+		co_return permission;
+	permission = co_await checkDirectoryMutation(credentials, targetParent, target);
+	if(permission != Error::success)
+		co_return permission;
+	if(&sourceParent == &targetParent)
+		co_return Error::success;
+
+	// Moving a directory to another parent changes its '..' entry.
+	if(source.getType() == VfsType::directory) {
+		permission = co_await checkNodeAccess(credentials, source, W_OK);
+		if(permission != Error::success)
+			co_return permission;
+	}
+	if(exchange && target && target->getType() == VfsType::directory)
+		co_return co_await checkNodeAccess(credentials, *target, W_OK);
+	co_return Error::success;
+}
+
 async::result<managarm::posix::Errors> exchangeLinks(std::shared_ptr<Process> self, ViewPath first,
-		ViewPath secondRelativeTo, std::string secondPath) {
+		smarter::shared_ptr<FsLink, LinkRc> firstParent, const std::string &firstName,
+		ViewPath secondRelativeTo, std::string secondPath, const FileAccessCredentials &credentials) {
 	PathResolver resolver;
-	resolver.setup(self->fsContext()->getRoot(), secondRelativeTo, std::move(secondPath), self.get());
-	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveNamedLink);
+	resolver.setup(self->fsContext()->getRoot(), secondRelativeTo, std::move(secondPath), self.get(), credentials);
+	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveNamedLink | resolveTrackLeaf);
 	if(!resolveResult)
 		co_return resolveResult.error() | toPosixError | toPosixProtoError;
 	ViewPath second{resolver.currentView(), resolver.currentLink()};
 
 	// Mount points and the root resolve to root links, which have no parent to exchange them in.
-	auto firstParent = first.second->getParent();
-	auto secondParent = second.second->getParent();
+	auto [secondParent, secondName] = resolver.leafLocation();
 	if(!firstParent || !secondParent)
 		co_return managarm::posix::Errors::RESOURCE_IN_USE;
 
@@ -50,9 +81,29 @@ async::result<managarm::posix::Errors> exchangeLinks(std::shared_ptr<Process> se
 		co_return managarm::posix::Errors::READONLY_FILESYSTEM;
 
 	// Files that are inherited from the initrd do not have the same superblock as their links.
-	auto superblock = firstParent->getTarget()->superblock();
-	if(superblock != secondParent->getTarget()->superblock())
+	auto firstDirectory = firstParent->getTarget();
+	auto secondDirectory = secondParent->getTarget();
+	auto superblock = firstDirectory->superblock();
+	if(superblock != secondDirectory->superblock())
 		co_return managarm::posix::Errors::CROSS_DEVICE_LINK;
+
+	auto firstTarget = first.second->getTarget();
+	auto secondTarget = second.second->getTarget();
+	auto inodeLocks = co_await lockInodes(*firstDirectory, secondDirectory.get(),
+			firstTarget.get(), secondTarget.get());
+	auto valid = co_await revalidateLink(*firstParent, firstName, first.second.get());
+	if(valid != Error::success)
+		co_return valid | toPosixProtoError;
+	valid = co_await revalidateLink(*secondParent, secondName, second.second.get());
+	if(valid != Error::success)
+		co_return valid | toPosixProtoError;
+	if(firstTarget.get() != secondTarget.get()) {
+		auto permission = co_await checkRenamePermissions(credentials,
+				*firstDirectory, *firstTarget, *secondDirectory, secondTarget.get(), true);
+		if(permission != Error::success)
+			co_return permission | toPosixProtoError;
+	}
+
 	auto result = co_await superblock->exchange(first.second.get(), second.second.get());
 	if(!result)
 		co_return result.error() | toPosixProtoError;
@@ -111,13 +162,21 @@ HandleRequest::operator()(managarm::posix::ChdirRequest &&req,
 
 	logRequest(logRequests, self, "CHDIR");
 
-	auto pathResult = co_await resolve(self->fsContext()->getRoot(),
-			self->fsContext()->getWorkingDirectory(), req.path(), self.get());
-	if(!pathResult) {
-		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::ChdirResponse>(conversation, pathResult.error() | toPosixError | toPosixProtoError));
+	PathResolver resolver;
+	resolver.setup(self->fsContext()->getRoot(), self->fsContext()->getWorkingDirectory(), req.path(), self.get());
+	auto result = co_await resolver.resolve();
+	if(!result) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::ChdirResponse>(conversation, result.error() | toPosixError | toPosixProtoError));
 		co_return {};
 	}
-	auto path = pathResult.value();
+	ViewPath path{resolver.currentView(), resolver.currentLink()};
+	auto node = path.second->getTarget();
+	auto permission = node->getType() == VfsType::directory
+			? co_await checkNodeAccess(resolver.accessCredentials(), *node, X_OK) : Error::notDirectory;
+	if(permission != Error::success) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::ChdirResponse>(conversation, permission | toPosixProtoError));
+		co_return {};
+	}
 	auto cwdResult = self->fsContext()->changeWorkingDirectory(path);
 	if(!cwdResult) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::ChdirResponse>(conversation, cwdResult.error() | toPosixProtoError));
@@ -152,8 +211,15 @@ HandleRequest::operator()(managarm::posix::FchdirRequest &&req,
 		co_return {};
 	}
 
-	auto cwdResult = self->fsContext()->changeWorkingDirectory({file->associatedMount(),
-			file->associatedLink()});
+	auto node = file->associatedLink()->getTarget();
+	auto permission = node->getType() == VfsType::directory
+			? co_await checkNodeAccess(self->threadGroup()->effectiveFileCredentials(), *node, X_OK)
+			: Error::notDirectory;
+	if(permission != Error::success) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::FchdirResponse>(conversation, permission | toPosixProtoError));
+		co_return {};
+	}
+	auto cwdResult = self->fsContext()->changeWorkingDirectory({file->associatedMount(), file->associatedLink()});
 	if(!cwdResult) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::FchdirResponse>(conversation, cwdResult.error() | toPosixProtoError));
 		co_return {};
@@ -180,49 +246,58 @@ HandleRequest::operator()(managarm::posix::AccessAtRequest &&req,
 		co_return std::unexpected(tailRes.error());
 	logBragiRequest(req);
 
-	ViewPath relative_to;
-	smarter::shared_ptr<File, FileHandle> file;
-
-	ResolveFlags resolveFlags = {};
-
-	if(req.flags() & AT_SYMLINK_NOFOLLOW)
-		resolveFlags |= resolveDontFollow;
-
-	// AT_EACCESS makes no difference since ACCESSAT does not check permissions (yet).
-	if(req.flags() & ~(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH)) {
-		std::cout << "posix: ACCESSAT unknown flag is unimplemented: " << req.flags() << std::endl;
-		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
+	if((req.mode() & ~(R_OK | W_OK | X_OK))
+			|| (req.flags() & ~(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH))) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation,
+				managarm::posix::Errors::ILLEGAL_ARGUMENTS));
+		co_return {};
+	}
+	if(req.path().empty() && !(req.flags() & AT_EMPTY_PATH)) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation,
+				managarm::posix::Errors::FILE_NOT_FOUND));
 		co_return {};
 	}
 
-	if(req.fd() == AT_FDCWD) {
-		relative_to = self->fsContext()->getWorkingDirectory();
-	} else {
-		file = self->fileContext()->getFile(req.fd());
-
+	auto credentials = (req.flags() & AT_EACCESS)
+			? self->threadGroup()->effectiveFileCredentials()
+			: self->threadGroup()->realFileCredentials();
+	auto relativeTo = self->fsContext()->getWorkingDirectory();
+	if(!req.path().starts_with('/') && req.fd() != AT_FDCWD) {
+		auto file = self->fileContext()->getFile(req.fd());
 		if(!file) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, managarm::posix::Errors::NO_SUCH_FD));
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation,
+					managarm::posix::Errors::NO_SUCH_FD));
 			co_return {};
 		}
-
-		relative_to = {file->associatedMount(), file->associatedLink()};
+		relativeTo = {file->associatedMount(), file->associatedLink()};
 	}
 
+	ViewPath target;
 	if(req.path().empty() && (req.flags() & AT_EMPTY_PATH)) {
-		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
-		co_return {};
+		target = std::move(relativeTo);
+	} else {
+		PathResolver resolver;
+		resolver.setup(self->fsContext()->getRoot(), std::move(relativeTo), req.path(), self.get(),
+				credentials);
+		auto flags = (req.flags() & AT_SYMLINK_NOFOLLOW) ? resolveDontFollow : 0;
+		auto result = co_await resolver.resolve(flags);
+		if(!result) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation,
+					result.error() | toPosixError | toPosixProtoError));
+			co_return {};
+		}
+		target = {resolver.currentView(), resolver.currentLink()};
 	}
 
-	auto pathResult = co_await resolve(self->fsContext()->getRoot(),
-			relative_to, req.path(), self.get(), resolveFlags);
-	if(!pathResult) {
-		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, pathResult.error() | toPosixError | toPosixProtoError));
-		co_return {};
+	auto node = target.second->getTarget();
+	auto result = co_await checkNodeAccess(credentials, *node, req.mode());
+	if(result == Error::success && (req.mode() & W_OK) && target.first && target.first->isReadOnly()) {
+		auto type = node->getType();
+		if(type != VfsType::charDevice && type != VfsType::blockDevice
+				&& type != VfsType::fifo && type != VfsType::socket)
+			result = Error::readOnlyFilesystem;
 	}
-
-	logRequest(logRequests || logPaths, self, "ACCESSAT", "'{}'", pathResult.value().getPath(self->fsContext()->getRoot()));
-
-	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
+	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::AccessAtResponse>(conversation, result | toPosixProtoError));
 	co_return {};
 }
 
@@ -276,18 +351,37 @@ HandleRequest::operator()(managarm::posix::MkdirAtRequest &&req,
 
 	auto parentLink = resolver.currentLink();
 	auto parent = parentLink->getTarget();
+	co_await parent->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+	auto search = co_await checkNodeAccess(resolver.accessCredentials(), *parent, X_OK);
+	if(search != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkdirAtResponse>(conversation, search | toPosixProtoError));
+		co_return {};
+	}
+
 	// Report existing entries before calling into the file system, which may
 	// not support creating entries at all. This is only a hint: a concurrent creation is
 	// caught by the file system, whose error stays authoritative.
 	auto existsResult = co_await parent->getLink(parentLink.get(), resolver.nextComponent());
 	if (existsResult) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkdirAtResponse>(conversation, managarm::posix::Errors::ALREADY_EXISTS));
 		co_return {};
 	}
 
 	MountWriteHold writeHold{resolver.currentView()};
 	if(!writeHold) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkdirAtResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
+		co_return {};
+	}
+
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+	if(permission != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkdirAtResponse>(conversation,
+				permission | toPosixProtoError));
 		co_return {};
 	}
 
@@ -297,6 +391,8 @@ HandleRequest::operator()(managarm::posix::MkdirAtRequest &&req,
 	    resolver.nextComponent(),
 	    req.mode() & (S_IRWXU | S_IRWXG | S_IRWXO | S_ISVTX)
 	);
+	inodeLock.unlock();
+
 	if(auto error = std::get_if<Error>(&result); error) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkdirAtResponse>(conversation, *error | toPosixProtoError));
 		co_return {};
@@ -358,17 +454,36 @@ HandleRequest::operator()(managarm::posix::MkfifoAtRequest &&req,
 
 	auto parentLink = resolver.currentLink();
 	auto parent = parentLink->getTarget();
+	co_await parent->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+	auto search = co_await checkNodeAccess(resolver.accessCredentials(), *parent, X_OK);
+	if(search != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkfifoAtResponse>(conversation, search | toPosixProtoError));
+		co_return {};
+	}
+
 	// Report existing entries before calling into the file system, which may
 	// not support creating entries at all. This is only a hint: a concurrent creation is
 	// caught by the file system, whose error stays authoritative.
 	if(co_await parent->getLink(parentLink.get(), resolver.nextComponent())) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkfifoAtResponse>(conversation, managarm::posix::Errors::ALREADY_EXISTS));
 		co_return {};
 	}
 
 	MountWriteHold writeHold{resolver.currentView()};
 	if(!writeHold) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkfifoAtResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
+		co_return {};
+	}
+
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+	if(permission != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkfifoAtResponse>(conversation,
+				permission | toPosixProtoError));
 		co_return {};
 	}
 
@@ -377,6 +492,8 @@ HandleRequest::operator()(managarm::posix::MkfifoAtRequest &&req,
 		resolver.nextComponent(),
 		req.mode() & 07777, self->fsContext()->getUmask()
 	);
+	inodeLock.unlock();
+
 	if(!result) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MkfifoAtResponse>(conversation,
 				result.error() | toPosixProtoError));
@@ -453,7 +570,7 @@ HandleRequest::operator()(managarm::posix::LinkAtRequest &&req,
 
 	PathResolver new_resolver;
 	new_resolver.setup(self->fsContext()->getRoot(),
-			relative_to, req.target_path(), self.get());
+			relative_to, req.target_path(), self.get(), resolver.accessCredentials());
 	auto new_resolveResult = co_await new_resolver.resolve(
 			resolvePrefix | resolveCreatesNonDirectory);
 	if(!new_resolveResult) {
@@ -485,7 +602,19 @@ HandleRequest::operator()(managarm::posix::LinkAtRequest &&req,
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::LinkAtResponse>(conversation, managarm::posix::Errors::INSUFFICIENT_PERMISSION));
 		co_return {};
 	}
+	co_await directory->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, directory->inodeMutex};
+	auto permission = co_await checkDirectoryMutation(new_resolver.accessCredentials(), *directory);
+	if(permission != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::LinkAtResponse>(conversation,
+				permission | toPosixProtoError));
+		co_return {};
+	}
+
 	auto result = co_await directory->link(directoryLink.get(), new_resolver.nextComponent(), target);
+	inodeLock.unlock();
+
 	if(!result) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::LinkAtResponse>(conversation, result.error() | toPosixProtoError));
 		co_return {};
@@ -561,7 +690,19 @@ HandleRequest::operator()(managarm::posix::SymlinkAtRequest &&req,
 
 	auto parentLink = resolver.currentLink();
 	auto parent = parentLink->getTarget();
+	co_await parent->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+	if(permission != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::SymlinkAtResponse>(conversation,
+				permission | toPosixProtoError));
+		co_return {};
+	}
+
 	auto result = co_await parent->symlink(parentLink.get(), self.get(), resolver.nextComponent(), req.target_path());
+	inodeLock.unlock();
+
 	if(auto error = std::get_if<Error>(&result); error) {
 		auto posixError = *error == Error::illegalOperationTarget
 			? managarm::posix::Errors::ILLEGAL_ARGUMENTS
@@ -692,14 +833,15 @@ HandleRequest::operator()(managarm::posix::RenameAtRequest &&req,
 	PathResolver resolver;
 	resolver.setup(self->fsContext()->getRoot(),
 			relative_to, req.path(), self.get());
-	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveNamedLink);
+	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveNamedLink | resolveTrackLeaf);
 	if(!resolveResult) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, resolveResult.error() | toPosixError | toPosixProtoError));
 		co_return {};
 	}
 
 	// Mount points and the root resolve to root links, which have no parent to rename them in.
-	if(!resolver.currentLink()->getParent()) {
+	auto [sourceParentLink, sourceName] = resolver.leafLocation();
+	if(!sourceParentLink) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, managarm::posix::Errors::RESOURCE_IN_USE));
 		co_return {};
 	}
@@ -719,7 +861,9 @@ HandleRequest::operator()(managarm::posix::RenameAtRequest &&req,
 
 	if(req.flags() & RENAME_EXCHANGE) {
 		auto error = co_await exchangeLinks(self,
-				{resolver.currentView(), resolver.currentLink()}, relative_to, req.target_path());
+				{resolver.currentView(), resolver.currentLink()}, sourceParentLink, sourceName,
+				relative_to, req.target_path(),
+				resolver.accessCredentials());
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, error));
 		co_return {};
 	}
@@ -727,7 +871,7 @@ HandleRequest::operator()(managarm::posix::RenameAtRequest &&req,
 	// TODO: Add resolveNoTrailingSlash if source is not a directory?
 	PathResolver new_resolver;
 	new_resolver.setup(self->fsContext()->getRoot(),
-			relative_to, req.target_path(), self.get());
+			relative_to, req.target_path(), self.get(), resolver.accessCredentials());
 	auto new_resolveResult = co_await new_resolver.resolve(resolvePrefix);
 	if(!new_resolveResult) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, new_resolveResult.error() | toPosixError | toPosixProtoError));
@@ -761,15 +905,59 @@ HandleRequest::operator()(managarm::posix::RenameAtRequest &&req,
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, managarm::posix::Errors::CROSS_DEVICE_LINK));
 		co_return {};
 	}
-	auto result = co_await superblock->rename(resolver.currentLink().get(),
-			directoryLink.get(), new_resolver.nextComponent());
-	if(!result) {
-		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, result.error() | toPosixProtoError));
+	auto source = resolver.currentLink()->getTarget();
+	auto sourceParent = sourceParentLink->getTarget();
+	while(true) {
+		auto destination = co_await directory->getLink(directoryLink.get(), new_resolver.nextComponent());
+		if(!destination && destination.error() != Error::noSuchFile) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation,
+					destination.error() | toPosixProtoError));
+			co_return {};
+		}
+		auto victim = destination && destination.value() ? destination.value()->getTarget() : nullptr;
+		auto inodeLocks = co_await lockInodes(*sourceParent, directory.get(), source.get(), victim.get());
+		auto sourceValid = co_await revalidateLink(*sourceParentLink, sourceName, resolver.currentLink().get());
+		if(sourceValid != Error::success) {
+			inodeLocks.clear();
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, sourceValid | toPosixProtoError));
+			co_return {};
+		}
+		auto destinationValid = co_await revalidateLink(*directoryLink, new_resolver.nextComponent(),
+				destination ? destination.value().get() : nullptr);
+		if(destinationValid == Error::noSuchFile)
+			continue;
+		if(destinationValid != Error::success) {
+			inodeLocks.clear();
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, destinationValid | toPosixProtoError));
+			co_return {};
+		}
+		// Neither directory entry changes when both names refer to the same inode.
+		if(source.get() == victim.get()) {
+			inodeLocks.clear();
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
+			co_return {};
+		}
+
+		auto permission = co_await checkRenamePermissions(resolver.accessCredentials(),
+				*sourceParent, *source, *directory, victim.get(), false);
+		if(permission != Error::success) {
+			inodeLocks.clear();
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, permission | toPosixProtoError));
+			co_return {};
+		}
+
+		auto result = co_await superblock->rename(resolver.currentLink().get(),
+				directoryLink.get(), new_resolver.nextComponent());
+		inodeLocks.clear();
+
+		if(!result) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, result.error() | toPosixProtoError));
+			co_return {};
+		}
+
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
 		co_return {};
 	}
-
-	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RenameAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
-	co_return {};
 }
 
 async::result<std::expected<void, DispatchError>>
@@ -810,7 +998,7 @@ HandleRequest::operator()(managarm::posix::UnlinkAtRequest &&req,
 	resolver.setup(self->fsContext()->getRoot(),
 			relative_to, req.path(), self.get());
 
-	auto resolveResult = co_await resolver.resolve(resolveDontFollow);
+	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveTrackLeaf);
 	if(!resolveResult) {
 		// TODO: Only send IS_DIRECTORY when AT_REMOVEDIR is not specified, fix this when flag handling is implemented.
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, resolveResult.error() | toPosixError | toPosixProtoError));
@@ -823,7 +1011,7 @@ HandleRequest::operator()(managarm::posix::UnlinkAtRequest &&req,
 
 	target_link = resolver.currentLink();
 
-	auto [parent, name] = target_link->getParentAndName();
+	auto [parent, name] = resolver.leafLocation();
 	if(!parent) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, managarm::posix::Errors::RESOURCE_IN_USE));
 		co_return {};
@@ -834,20 +1022,40 @@ HandleRequest::operator()(managarm::posix::UnlinkAtRequest &&req,
 		co_return {};
 	}
 	auto owner = parent->getTarget();
+	auto victim = target_link->getTarget();
+	auto inodeLocks = co_await lockInodes(*owner, victim.get());
+	auto valid = co_await revalidateLink(*parent, name, target_link.get());
+	if(valid != Error::success) {
+		inodeLocks.clear();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, valid | toPosixProtoError));
+		co_return {};
+	}
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *owner,
+			victim.get());
+	if(permission != Error::success) {
+		inodeLocks.clear();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation,
+				permission | toPosixProtoError));
+		co_return {};
+	}
+
 	if (req.flags() & AT_REMOVEDIR) {
 		auto result = co_await owner->rmdir(std::move(name));
 		if(!result) {
+			inodeLocks.clear();
 			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, result.error() | toPosixProtoError));
 			co_return {};
 		}
 	} else {
 		auto result = co_await owner->unlink(std::move(name));
 		if(!result) {
+			inodeLocks.clear();
 			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, result.error() | toPosixProtoError));
 			co_return {};
 		}
 	}
 
+	inodeLocks.clear();
 	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UnlinkAtResponse>(conversation, managarm::posix::Errors::SUCCESS));
 	co_return {};
 }
@@ -869,7 +1077,7 @@ HandleRequest::operator()(managarm::posix::RmdirRequest &&req,
 	resolver.setup(self->fsContext()->getRoot(), self->fsContext()->getWorkingDirectory(),
 			req.path(), self.get());
 
-	auto resolveResult = co_await resolver.resolve(resolveDontFollow);
+	auto resolveResult = co_await resolver.resolve(resolveDontFollow | resolveTrackLeaf);
 	if(!resolveResult) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation, resolveResult.error() | toPosixError | toPosixProtoError));
 		co_return {};
@@ -881,7 +1089,7 @@ HandleRequest::operator()(managarm::posix::RmdirRequest &&req,
 
 	target_link = resolver.currentLink();
 
-	auto [parent, name] = target_link->getParentAndName();
+	auto [parent, name] = resolver.leafLocation();
 	// Mount points resolve to the root link of the mounted file system, which has no parent.
 	if(!parent) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation, managarm::posix::Errors::RESOURCE_IN_USE));
@@ -892,7 +1100,27 @@ HandleRequest::operator()(managarm::posix::RmdirRequest &&req,
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
 		co_return {};
 	}
-	auto result = co_await parent->getTarget()->rmdir(std::move(name));
+	auto owner = parent->getTarget();
+	auto victim = target_link->getTarget();
+	auto inodeLocks = co_await lockInodes(*owner, victim.get());
+	auto valid = co_await revalidateLink(*parent, name, target_link.get());
+	if(valid != Error::success) {
+		inodeLocks.clear();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation, valid | toPosixProtoError));
+		co_return {};
+	}
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *owner,
+			victim.get());
+	if(permission != Error::success) {
+		inodeLocks.clear();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation,
+				permission | toPosixProtoError));
+		co_return {};
+	}
+
+	auto result = co_await owner->rmdir(std::move(name));
+	inodeLocks.clear();
+
 	if(!result) {
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::RmdirResponse>(conversation, result.error() | toPosixProtoError));
 		co_return {};
@@ -1362,6 +1590,12 @@ HandleRequest::operator()(managarm::posix::UtimensAtRequest &&req,
 
 	logRequest(logRequests || logPaths, self, "UTIMENSAT");
 
+	if(req.atimeNsec() == UTIME_OMIT && req.mtimeNsec() == UTIME_OMIT) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UtimensAtResponse>(
+				conversation, managarm::posix::Errors::SUCCESS));
+		co_return {};
+	}
+
 	ViewPath relativeTo;
 	smarter::shared_ptr<File, FileHandle> file;
 	smarter::shared_ptr<FsNode> target = nullptr;
@@ -1436,7 +1670,8 @@ HandleRequest::operator()(managarm::posix::UtimensAtRequest &&req,
 		mtime = {static_cast<time_t>(req.mtimeSec()), static_cast<long>(req.mtimeNsec())};
 	}
 
-	auto error = co_await target->utimensat(atime, mtime, time);
+	auto setBothToNow = req.atimeNsec() == UTIME_NOW && req.mtimeNsec() == UTIME_NOW;
+	auto error = co_await target->utimensatForCaller(*self, atime, mtime, time, setBothToNow);
 
 	FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::UtimensAtResponse>(conversation, error | toPosixProtoError));
 	co_return {};
@@ -1500,9 +1735,8 @@ HandleRequest::operator()(managarm::posix::OpenAtRequest &&req,
 
 	ViewPath relative_to;
 	smarter::shared_ptr<File, FileHandle> file;
-	smarter::shared_ptr<FsLink, LinkRc> target_link;
 
-	if(req.fd() == AT_FDCWD) {
+	if(req.fd() == AT_FDCWD || req.path().starts_with('/')) {
 		relative_to = self->fsContext()->getWorkingDirectory();
 	} else {
 		file = self->fileContext()->getFile(req.fd());
@@ -1518,132 +1752,165 @@ HandleRequest::operator()(managarm::posix::OpenAtRequest &&req,
 	PathResolver resolver;
 	resolver.setup(self->fsContext()->getRoot(),
 			relative_to, req.path(), self.get());
-	if(req.flags() & managarm::posix::OpenFlags::OF_CREATE) {
-		auto resolveResult = co_await resolver.resolve(
-				resolvePrefix | resolveOpenCreate);
-		if(!resolveResult) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
-					resolveResult.error() | toPosixError | toPosixProtoError));
-			co_return {};
-		}
+	auto pathOnly = bool(req.flags() & managarm::posix::OpenFlags::OF_PATH);
+	auto create = !pathOnly && (req.flags() & managarm::posix::OpenFlags::OF_CREATE);
+	auto exclusive = create && (req.flags() & managarm::posix::OpenFlags::OF_EXCLUSIVE);
+	if(create && (req.flags() & managarm::posix::OpenFlags::OF_DIRECTORY)) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
+		co_return {};
+	}
+	ResolveFlags resolveFlags = 0;
+	if(exclusive || (req.flags() & managarm::posix::OpenFlags::OF_NOFOLLOW))
+		resolveFlags |= resolveDontFollow;
+	MountWriteHold writeHold;
+	smarter::shared_ptr<FsLink, LinkRc> link;
+	bool created = false;
 
-		logRequest(logRequests || logPaths, self, "OPENAT", "create '{}'",
-			ViewPath{resolver.currentView(), resolver.currentLink()}
-			.getPath(self->fsContext()->getRoot()));
-
-		if (!resolver.hasComponent()) {
-			if (semantic_flags & semanticWrite)
-				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::IS_DIRECTORY));
-			else
-				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::ALREADY_EXISTS));
-			co_return {};
-		}
-
-		auto directoryLink = resolver.currentLink();
-		auto directory = directoryLink->getTarget();
-
-		MountWriteHold writeHold{resolver.currentView()};
-		std::expected<smarter::shared_ptr<FsLink, LinkRc>, Error> linkResult;
-		if(!writeHold) {
-			auto existing = co_await directory->getLink(directoryLink.get(), resolver.nextComponent());
-			if(!existing)
-				linkResult = std::unexpected{existing.error() == Error::noSuchFile ? Error::readOnlyFilesystem : existing.error()};
-			else if(req.flags() & managarm::posix::OpenFlags::OF_EXCLUSIVE)
-				linkResult = std::unexpected{Error::alreadyExists};
-			else
-				linkResult = std::move(existing.value());
-		}else{
-			linkResult = co_await directory->getLinkOrCreate(directoryLink.get(), self.get(), resolver.nextComponent(),
-				req.mode() & 07777, req.flags() & managarm::posix::OpenFlags::OF_EXCLUSIVE, self->fsContext()->getUmask());
-		}
-		if (!linkResult) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, linkResult.error() | toPosixProtoError));
-			co_return {};
-		}
-		auto link = linkResult.value();
-		assert(link);
-		auto node = link->getTarget();
-		if (node->getType() == VfsType::directory) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::IS_DIRECTORY));
-			co_return {};
-		}
-
-		if(writesToMount(node->getType()) && !writeHold) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
-			co_return {};
-		}
-
-		auto fileResult = co_await node->open(self.get(), resolver.currentView(), std::move(link),
-							semantic_flags);
-		if(!fileResult) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
-					fileResult.error() | toPosixProtoError));
-			co_return {};
-		}
-		file = fileResult.value();
-		assert(file);
-
-		if(writesToMount(node->getType()))
-			file->setWriteHold(std::move(writeHold));
-	}else{
-		ResolveFlags resolveFlags = 0;
-
-		if(req.flags() & managarm::posix::OpenFlags::OF_NOFOLLOW)
-			resolveFlags |= resolveDontFollow;
-
-		auto resolveResult = co_await resolver.resolve(resolveFlags);
-		if(!resolveResult) {
-			// TODO: Verify additional constraints for sending EISDIR.
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, resolveResult.error() | toPosixError | toPosixProtoError));
-			co_return {};
-		}
-
-		logRequest(logRequests || logPaths, self, "OPENAT", "open '{}'",
-			ViewPath{resolver.currentView(), resolver.currentLink()}
-			.getPath(self->fsContext()->getRoot()));
-
-		auto target = resolver.currentLink()->getTarget();
-		if (target->getType() == VfsType::directory && (semantic_flags & semanticWrite)) {
-			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::IS_DIRECTORY));
-			co_return {};
-		}
-
-		if(req.flags() & managarm::posix::OpenFlags::OF_DIRECTORY) {
-			if(target->getType() != VfsType::directory) {
-				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::NOT_A_DIRECTORY));
-				co_return {};
-			}
-		}
-
-		if(req.flags() & managarm::posix::OpenFlags::OF_PATH) {
-			auto dummyFile = smarter::make_shared<DummyFile>(resolver.currentView(), resolver.currentLink());
-			dummyFile->setupWeakFile(dummyFile);
-			DummyFile::serve(dummyFile);
-			file = File::constructHandle(std::move(dummyFile));
-		} else {
-			// this can only be a symlink if O_NOFOLLOW has been passed
-			if(target->getType() == VfsType::symlink) {
-				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::SYMBOLIC_LINK_LOOP));
-				co_return {};
-			}
-
-			MountWriteHold fileWriteHold;
-			if(writesToMount(target->getType()) && !fileWriteHold.acquire(resolver.currentView())) {
-				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
-				co_return {};
-			}
-
-			auto fileResult = co_await target->open(self.get(), resolver.currentView(), resolver.currentLink(), semantic_flags);
-			if(!fileResult) {
+	if(create) {
+		while(true) {
+			auto prefix = co_await resolver.resolve(resolvePrefix | resolveOpenCreate);
+			if(!prefix) {
 				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
-						fileResult.error() | toPosixProtoError));
+						prefix.error() | toPosixError | toPosixProtoError));
 				co_return {};
 			}
-			file = fileResult.value();
 
-			if(writesToMount(target->getType()))
-				file->setWriteHold(std::move(fileWriteHold));
+			auto resolved = co_await resolver.resolve(resolveFlags | resolveAllowMissing);
+			if(!resolved) {
+				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+						resolved.error() | toPosixError | toPosixProtoError));
+				co_return {};
+			}
+			if(resolver.hasComponent()) {
+				auto parent = resolver.currentLink();
+				auto directory = parent->getTarget();
+				co_await directory->inodeMutex.async_lock();
+				frg::unique_lock inodeLock{frg::adopt_lock, directory->inodeMutex};
+				auto search = co_await checkNodeAccess(resolver.accessCredentials(), *directory, X_OK);
+				if(search != Error::success) {
+					inodeLock.unlock();
+					FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+							search | toPosixProtoError));
+					co_return {};
+				}
+				auto existing = co_await directory->getLink(parent.get(), resolver.nextComponent());
+				if(existing && existing.value()) {
+					inodeLock.unlock();
+					if(exclusive) {
+						FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+								managarm::posix::Errors::ALREADY_EXISTS));
+						co_return {};
+					}
+					resolver.setup(self->fsContext()->getRoot(), relative_to, req.path(), self.get(),
+							resolver.accessCredentials());
+					continue;
+				}
+				if(!existing && existing.error() != Error::noSuchFile) {
+					inodeLock.unlock();
+					FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+							existing.error() | toPosixProtoError));
+					co_return {};
+				}
+				if(!writeHold.acquire(resolver.currentView())) {
+					inodeLock.unlock();
+					FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+							managarm::posix::Errors::READONLY_FILESYSTEM));
+					co_return {};
+				}
+				auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *directory);
+				if(permission != Error::success) {
+					inodeLock.unlock();
+					FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+							permission | toPosixProtoError));
+					co_return {};
+				}
+				auto result = co_await directory->getLinkOrCreate(parent.get(), self.get(),
+						resolver.nextComponent(), req.mode() & 07777, true, self->fsContext()->getUmask());
+				if(!result && result.error() == Error::alreadyExists && !exclusive) {
+					writeHold = {};
+					resolver.setup(self->fsContext()->getRoot(), relative_to, req.path(), self.get(),
+							resolver.accessCredentials());
+					continue;
+				}
+				if(!result) {
+					inodeLock.unlock();
+					FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+							result.error() | toPosixProtoError));
+					co_return {};
+				}
+				link = std::move(result.value());
+				created = true;
+			} else if(exclusive) {
+				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+						managarm::posix::Errors::ALREADY_EXISTS));
+				co_return {};
+			} else {
+				link = resolver.currentLink();
+			}
+			break;
 		}
+	} else {
+		auto resolved = co_await resolver.resolve(resolveFlags);
+		if(!resolved) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+					resolved.error() | toPosixError | toPosixProtoError));
+			co_return {};
+		}
+		link = resolver.currentLink();
+	}
+
+	logRequest(logRequests || logPaths, self, "OPENAT", "'{}'",
+			ViewPath{resolver.currentView(), link}.getPath(self->fsContext()->getRoot()));
+
+	auto node = link->getTarget();
+	auto type = node->getType();
+	if(type == VfsType::directory && (create || (semantic_flags & semanticWrite))) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::IS_DIRECTORY));
+		co_return {};
+	}
+	if((req.flags() & managarm::posix::OpenFlags::OF_DIRECTORY) && type != VfsType::directory) {
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::NOT_A_DIRECTORY));
+		co_return {};
+	}
+
+	if(pathOnly) {
+		auto dummyFile = smarter::make_shared<DummyFile>(resolver.currentView(), link);
+		dummyFile->setupWeakFile(dummyFile);
+		DummyFile::serve(dummyFile);
+		file = File::constructHandle(std::move(dummyFile));
+	} else {
+		if(type == VfsType::symlink) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, managarm::posix::Errors::SYMBOLIC_LINK_LOOP));
+			co_return {};
+		}
+
+		auto requested = 0;
+		if(semantic_flags & semanticRead)
+			requested |= R_OK;
+		if((semantic_flags & semanticWrite) || (req.flags() & managarm::posix::OpenFlags::OF_TRUNC))
+			requested |= W_OK;
+		if(!created) {
+			auto permission = co_await checkNodeAccess(resolver.accessCredentials(), *node, requested);
+			if(permission != Error::success) {
+				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+						permission | toPosixProtoError));
+				co_return {};
+			}
+		}
+
+		if(writesToMount(type) && !writeHold && !writeHold.acquire(resolver.currentView())) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation,
+					managarm::posix::Errors::READONLY_FILESYSTEM));
+			co_return {};
+		}
+		auto result = co_await node->open(self.get(), resolver.currentView(), std::move(link), semantic_flags);
+		if(!result) {
+			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, result.error() | toPosixProtoError));
+			co_return {};
+		}
+		file = std::move(result.value());
+		if(file && type == VfsType::regular && (semantic_flags & semanticWrite))
+			file->setWriteHold(std::move(writeHold));
 	}
 
 	if(!file) {
@@ -1669,10 +1936,9 @@ HandleRequest::operator()(managarm::posix::OpenAtRequest &&req,
 		}
 	}
 
-	if(req.flags() & managarm::posix::OpenFlags::OF_TRUNC) {
-		auto result = co_await file->truncate(0);
+	if(!pathOnly && (req.flags() & managarm::posix::OpenFlags::OF_TRUNC)) {
+		auto result = co_await file->truncateOnOpen();
 		// Objects that do not support truncation ignore O_TRUNC.
-		// TODO: This is better handled by forwarding O_TRUNC in semantic_flags.
 		if(!result && result.error() != protocols::fs::Error::illegalOperationTarget) {
 			FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::OpenAtResponse>(conversation, result.error() | toPosixError | toPosixProtoError));
 			co_return {};
@@ -1752,18 +2018,37 @@ HandleRequest::operator()(managarm::posix::MknodAtRequest &&req,
 
 	auto parentLink = resolver.currentLink();
 	auto parent = parentLink->getTarget();
+	co_await parent->inodeMutex.async_lock();
+	frg::unique_lock inodeLock{frg::adopt_lock, parent->inodeMutex};
+	auto search = co_await checkNodeAccess(resolver.accessCredentials(), *parent, X_OK);
+	if(search != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, search | toPosixProtoError));
+		co_return {};
+	}
+
 	// Report existing entries before calling into the file system, which may
 	// not support creating entries at all. This is only a hint: a concurrent creation is
 	// caught by the file system, whose error stays authoritative.
 	auto existsResult = co_await parent->getLink(parentLink.get(), resolver.nextComponent());
 	if (existsResult) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::ALREADY_EXISTS));
 		co_return {};
 	}
 
 	MountWriteHold writeHold{resolver.currentView()};
 	if(!writeHold) {
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::READONLY_FILESYSTEM));
+		co_return {};
+	}
+
+	auto permission = co_await checkDirectoryMutation(resolver.accessCredentials(), *parent);
+	if(permission != Error::success) {
+		inodeLock.unlock();
+		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation,
+				permission | toPosixProtoError));
 		co_return {};
 	}
 
@@ -1794,6 +2079,7 @@ HandleRequest::operator()(managarm::posix::MknodAtRequest &&req,
 
 		auto result = co_await parent->mkdev(parentLink.get(), self.get(), resolver.nextComponent(), type, dev,
 				req.mode() & 07777, self->fsContext()->getUmask());
+		inodeLock.unlock();
 		if(!result) {
 			if(result.error() == Error::illegalOperationTarget) {
 				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
@@ -1810,6 +2096,7 @@ HandleRequest::operator()(managarm::posix::MknodAtRequest &&req,
 			resolver.nextComponent(),
 			req.mode() & 07777, self->fsContext()->getUmask()
 		);
+		inodeLock.unlock();
 		if(!result) {
 			if(result.error() == Error::illegalOperationTarget) {
 				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
@@ -1823,6 +2110,7 @@ HandleRequest::operator()(managarm::posix::MknodAtRequest &&req,
 	} else if(type == VfsType::socket) {
 		auto result = co_await parent->mksocket(parentLink.get(), self.get(), resolver.nextComponent(),
 				req.mode() & 07777, self->fsContext()->getUmask());
+		inodeLock.unlock();
 		if(!result) {
 			if(result.error() == Error::illegalOperationTarget) {
 				FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
@@ -1836,6 +2124,7 @@ HandleRequest::operator()(managarm::posix::MknodAtRequest &&req,
 	} else {
 		// TODO: Handle regular files.
 		std::cout << "\e[31mposix: Creating regular files with mknod is not supported.\e[39m" << std::endl;
+		inodeLock.unlock();
 		FRG_CO_TRY(co_await sendErrorResponse<managarm::posix::MknodAtResponse>(conversation, managarm::posix::Errors::ILLEGAL_ARGUMENTS));
 		co_return {};
 	}

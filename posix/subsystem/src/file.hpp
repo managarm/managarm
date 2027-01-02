@@ -102,6 +102,7 @@ enum class [[nodiscard]] Error {
 
 	// Binary is corrupted or does not match a known binary format.
 	badExecutable,
+	symlinkLoop,
 
 	// Indices that the given object does not support the operation
 	// (e.g. readSymlink() is called on a file that is not a link).
@@ -222,6 +223,7 @@ inline protocols::fs::Error operator|(Error e, protocols::fs::ToFsProtoError) {
 		case Error::busy: return protocols::fs::Error::busy;
 		case Error::badProcessCredentials: return protocols::fs::Error::internalError;
 		case Error::readOnlyFilesystem: return protocols::fs::Error::readOnlyFilesystem;
+		case Error::symlinkLoop: return protocols::fs::Error::symlinkLoop;
 		case Error::unsupportedSocketType:
 		case Error::valueOverflow:
 			break;
@@ -270,6 +272,7 @@ inline managarm::posix::Errors operator|(Error e, ToPosixProtoError) {
 		case Error::badProcessCredentials: return managarm::posix::Errors::INTERNAL_ERROR;
 		case Error::readOnlyFilesystem: return managarm::posix::Errors::READONLY_FILESYSTEM;
 		case Error::valueOverflow: return managarm::posix::Errors::VALUE_OVERFLOW;
+		case Error::symlinkLoop: return managarm::posix::Errors::SYMBOLIC_LINK_LOOP;
 		case Error::fileClosed:
 		case Error::badExecutable:
 		case Error::seekOnPipe:
@@ -330,6 +333,7 @@ inline Error operator|(protocols::fs::Error e, ToPosixError) {
 		case protocols::fs::Error::noMemory: return Error::noMemory;
 		case protocols::fs::Error::busy: return Error::busy;
 		case protocols::fs::Error::readOnlyFilesystem: return Error::readOnlyFilesystem;
+		case protocols::fs::Error::symlinkLoop: return Error::symlinkLoop;
 		case protocols::fs::Error::destAddrRequired:
 		case protocols::fs::Error::netUnreachable:
 		case protocols::fs::Error::messageSize:
@@ -379,6 +383,7 @@ inline Error operator|(managarm::fs::Errors e, ToPosixError) {
 		case managarm::fs::Errors::BAD_FILE_DESCRIPTOR: return Error::badFileDescriptor;
 		case managarm::fs::Errors::BUSY: return Error::busy;
 		case managarm::fs::Errors::READONLY_FILESYSTEM: return Error::readOnlyFilesystem;
+		case managarm::fs::Errors::SYMBOLIC_LINK_LOOP: return Error::symlinkLoop;
 		case managarm::fs::Errors::DESTINATION_ADDRESS_REQUIRED:
 		case managarm::fs::Errors::NETWORK_UNREACHABLE:
 		case managarm::fs::Errors::MESSAGE_TOO_LARGE:
@@ -689,6 +694,8 @@ public:
 			std::vector<smarter::shared_ptr<File, FileHandle>> files, struct ucred creds);
 
 	virtual async::result<frg::expected<protocols::fs::Error>> truncate(size_t size);
+	// The open path has already checked write permission, even for a read-only descriptor.
+	virtual async::result<frg::expected<protocols::fs::Error>> truncateOnOpen();
 
 	virtual async::result<frg::expected<protocols::fs::Error>> allocate(int64_t offset, size_t size);
 
