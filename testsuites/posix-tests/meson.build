@@ -40,10 +40,11 @@ src = [
 
 deps = [cli11_dep, frigg]
 
-# These tests inspect hel handles or talk to posix directly.
+# These tests inspect hel handles, talk to posix directly or change the clock of the system.
 if host_machine.system() == 'managarm'
 	src += [
 		'src/client-handles.cpp',
+		'src/set-clock.cpp',
 		'src/unfinished-requests.cpp',
 		cxxbragi.process(protos/'posix/posix.bragi'),
 	]

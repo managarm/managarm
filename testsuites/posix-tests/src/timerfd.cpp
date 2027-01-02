@@ -114,3 +114,68 @@ DEFINE_TEST(timerfd_disarm_clears_expirations, ([] {
 
 	close(t);
 }));
+
+// Programs that display clocks use this to get woken up at each full minute.
+DEFINE_TEST(timerfd_realtime_interval_since_epoch, ([] {
+	int t = timerfd_create(CLOCK_REALTIME, 0);
+	assert(t > 0);
+
+	struct timespec before;
+	int ret = clock_gettime(CLOCK_REALTIME, &before);
+	assert(ret == 0);
+
+	struct itimerspec its {
+		.it_interval = {1, 0},
+		.it_value = {1, 0},
+	};
+	ret = timerfd_settime(t, TFD_TIMER_ABSTIME, &its, nullptr);
+	assert(ret == 0);
+
+	// Expirations since the epoch are reported at once.
+	uint64_t ev = 0;
+	ssize_t n = read(t, &ev, sizeof(ev));
+	assert(n == sizeof(ev));
+	assert(ev >= static_cast<uint64_t>(before.tv_sec));
+	assert(ev <= static_cast<uint64_t>(before.tv_sec) + 5);
+
+	// Afterwards, the timer expires at full seconds.
+	n = read(t, &ev, sizeof(ev));
+	assert(n == sizeof(ev));
+	assert(ev == 1);
+	struct timespec after;
+	ret = clock_gettime(CLOCK_REALTIME, &after);
+	assert(ret == 0);
+	assert(after.tv_nsec < 500'000'000);
+
+	close(t);
+}));
+
+// Each read can report a large number of expirations; the timer must not starve the rest of the system.
+DEFINE_TEST(timerfd_realtime_tiny_interval, ([] {
+	int t = timerfd_create(CLOCK_REALTIME, 0);
+	assert(t > 0);
+
+	struct itimerspec its {
+		.it_interval = {0, 1},
+		.it_value = {1, 0},
+	};
+	int ret = timerfd_settime(t, TFD_TIMER_ABSTIME, &its, nullptr);
+	assert(ret == 0);
+
+	for(int i = 0; i < 10; ++i) {
+		uint64_t ev = 0;
+		ssize_t n = read(t, &ev, sizeof(ev));
+		assert(n == sizeof(ev));
+		assert(ev);
+	}
+
+	its = {};
+	ret = timerfd_settime(t, 0, &its, nullptr);
+	assert(ret == 0);
+
+	struct pollfd pfd{.fd = t, .events = POLLIN, .revents = 0};
+	ret = poll(&pfd, 1, 50);
+	assert(ret == 0);
+
+	close(t);
+}));
